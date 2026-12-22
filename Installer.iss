@@ -10,7 +10,7 @@
 ; first so QuickPane.exe exists at the path in [Files].
 
 #define MyAppName "QuickPane"
-#define MyAppVersion "3.13.0"
+#define MyAppVersion "3.13.1"
 #define MyAppPublisher "PlexPixel"
 #define MyAppExe "QuickPane.exe"
 
