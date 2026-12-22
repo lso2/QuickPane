@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [3.13.1] - 2026-12-22
 
 ### Changed
 - The installer hides Explorer's own navigation pane, and uninstalling shows it again.
