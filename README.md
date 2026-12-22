@@ -426,7 +426,7 @@ QuickPane/
 
 ## Contributing
 
-Pull requests are welcome, and contributors are credited in the changelog. You keep the copyright in your code. [CONTRIBUTING.md](.github/CONTRIBUTING.md) has the terms.
+Pull requests are welcome. See [CONTRIBUTING.md](.github/CONTRIBUTING.md).
 
 1. Fork the repository
 2. Create a feature branch (`git checkout -b feature/your-feature`)
@@ -444,9 +444,7 @@ PlexPixel ([plexpixel.com](https://plexpixel.com))
 
 Copyright (C) 2026 PlexPixel
 
-QuickPane is licensed under the GNU General Public License version 3 (GPL-3.0-only), with additional terms under its section 7. The full text is in [LICENSE](LICENSE), and the additional terms are in [NOTICE.md](NOTICE.md). Sections 15 and 16 of the license disclaim any warranty and limit liability.
-
-Modified versions keep the credit "Based on QuickPane by PlexPixel" and are marked as changed. The QuickPane and PlexPixel names and logos are not licensed.
+QuickPane is licensed under the GNU General Public License version 3 (GPL-3.0-only), with the additional terms in [NOTICE.md](NOTICE.md). The full text is in [LICENSE](LICENSE).
 
 Parts of QuickPane are ported from jprisant's fork of QuickPane, under the MIT License. The ported parts and that license's text are in [NOTICE.md](NOTICE.md).
 
