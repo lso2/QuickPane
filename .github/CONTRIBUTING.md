@@ -1,6 +1,6 @@
 # Contributing to QuickPane
 
-Bug reports, ideas and pull requests are welcome. The steps are in the [README](../README.md#contributing).
+Bug reports, ideas and pull requests are welcome. The steps are in the [README](https://github.com/lso2/QuickPane/blob/main/README.md#contributing).
 
 ## Terms for contributed code
 
@@ -11,4 +11,4 @@ By opening a pull request with the box in the form checked, you agree to the fol
 - Your contribution is available to everyone under the GNU General Public License version 3, like the rest of QuickPane.
 - You also give PlexPixel a non-exclusive, perpetual, worldwide, royalty-free, irrevocable license to use, change, distribute and sublicense the contribution under any license, including in other PlexPixel apps.
 
-Contributors are credited in the [changelog](../CHANGELOG.md).
+Contributors are credited in the [changelog](https://github.com/lso2/QuickPane/blob/main/CHANGELOG.md).
