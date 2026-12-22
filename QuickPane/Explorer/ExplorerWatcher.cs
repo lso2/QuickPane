@@ -143,11 +143,13 @@ namespace QuickPane.Explorer
         // The location event of the pointer. A window gets ready for a drag of its border when the pointer arrives
         // on its sizing edge, before the button goes down. Nothing changes while the button is held: during a drag
         // the pointer runs ahead of the border, and a file dragged across a window is no reason to change it.
+        // Explorer with tabs lays out the content too late for the first step of a drag. Each switch is a full layout of
+        // the window, which takes seconds in Windows 10 Explorer, and its windows wait for the drag event.
         private void OnPointerMoved()
         {
             NM.POINT at;
             if (_windows.Count == 0 || PointerButton.IsDown() || !NM.GetCursorPos(out at)) return;
-            foreach (var win in _windows.Values) win.Pointed(at);
+            foreach (var kv in _windows) if (ExplorerTabs.Has(kv.Key)) kv.Value.Pointed(at);
         }
 
         private void OnDragEvent(uint eventType, IntPtr hwnd, int idObject, int idChild, uint thread)

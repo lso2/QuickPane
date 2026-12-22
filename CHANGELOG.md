@@ -10,6 +10,7 @@
 - Save and Open dialogs keep their controls beside the pane while a border is dragged and while the folder tree is hidden or shown.
 - Save and Open dialogs open at the size they were closed at, with their buttons in place.
 - Explorer windows keep their layout after a file dialog of an app that is not DPI aware opens, and that dialog gets the beside pane.
+- Explorer windows on Windows 10 stay responsive while the pointer moves across their edges.
 
 ## [3.13.0] - 2026-12-21
 
