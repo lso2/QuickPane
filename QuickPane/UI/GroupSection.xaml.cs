@@ -1,7 +1,7 @@
 // GroupSection.xaml.cs
 // Purpose: builds the Groups section of the pane: group headers, tab strips, tab buttons and pin rows.
 // Reason: row building is one responsibility, separate from drag and drop and from menus.
-// Defines: GroupSection (owner of the partial set), PinnedFolderExtensions.
+// Defines: GroupSection (owner of the partial set), GroupSection.GroupBlock, GroupSection.GroupTab.
 // Set: GroupSection.xaml.cs, GroupSection.Drop.cs, GroupSection.Menus.cs.
 // Doc: docs/notes/QuickPane/UI/GroupSection.xaml.cs.md
 using System;
@@ -9,11 +9,9 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Media;
-using WinForms = System.Windows.Forms;
-using QuickPane.Interop;
+using System.Windows.Threading;
 using QuickPane.Models;
 using QuickPane.Services;
 
@@ -22,11 +20,48 @@ namespace QuickPane.UI
     /// <summary>The Groups section. Each group holds one or more tabs; a single-tab group looks like a
     /// plain group, several tabs show a scrollable tab row. Pins, tabs, and groups all drag to reorder,
     /// dragging a group onto another merges its tabs in, dragging a tab to empty space makes it a
-    /// group, and a pin or file dropped on a tab button is placed in that tab. The embedded pane cannot
-    /// host an inline text box, and naming uses a top-level prompt.</summary>
+    /// group, and a pin or file dropped on a tab button is placed in that tab.</summary>
     public partial class GroupSection : UserControl
     {
+        /// <summary>One group on screen. It stays from scan to scan, and a scan replaces the group and tab in
+        /// it. Handlers read them from here at the moment they run.</summary>
+        private sealed class GroupBlock
+        {
+            // Header and rows are 1 panel. A group with nothing left after filtering goes away as a whole.
+            public readonly StackPanel Panel = new StackPanel { Tag = UiHelpers.FilterBlockTag };
+            public readonly StackPanel Items = new StackPanel();
+            public readonly FrameworkElement LineAbove = UiHelpers.MakeSeparator();
+            public readonly RowCache Rows = new RowCache();
+            public Dictionary<FolderTreeNode, PinnedFolder> Pins = new Dictionary<FolderTreeNode, PinnedFolder>();
+            public PinnedGroup Group;
+            public PinnedTab Tab;          // the tab whose pins are on screen
+            public List<string> HeaderTabs; // the tab folders the header was built from
+            public RotateTransform Chevron;
+            public TabStrip Strip;         // null for a group with 1 tab
+            public bool StripPlaced;       // it started at a position it was scrolled to before
+            public List<GroupTab> Buttons;
+            public GroupTab Marked;        // the button drawn as the active tab
+            public bool Open, Filled;
+        }
+
+        /// <summary>A tab's button in the strip.</summary>
+        private sealed class GroupTab : TabButton
+        {
+            private readonly GroupBlock _block;
+            private readonly int _index;
+
+            public GroupTab(GroupBlock block, int index) : base(block.Group.Tabs[index].Name)
+            {
+                _block = block;
+                _index = index;
+            }
+
+            public PinnedTab Tab { get { return _block.Group.Tabs[_index]; } }
+        }
+
+        private Dictionary<string, GroupBlock> _blocks = new Dictionary<string, GroupBlock>(StringComparer.OrdinalIgnoreCase);
         private Action<string> _navigate;
+        private bool _wired, _detached, _rebuildQueued, _searching;
 
         public GroupSection()
         {
@@ -38,280 +73,309 @@ namespace QuickPane.UI
             Root.DragOver += OnRootDragOver;
             Root.Drop += OnRootDrop;
             Root.DragLeave += (s, e) => FolderTreeNode.ClearDropHighlight();
+            // Windows theme changes unload a pane's content and load it again.
+            Loaded += (s, e) => { if (!_wired) { Wire(); QueueRebuild(); } };
             Unloaded += (s, e) => Unwire();
         }
 
-        // The section listens for its own data so a groups change repaints just this section, and
-        // probe/icon results arriving from the worker repaint it with the corrected state.
-        private bool _sectionWired;
-        private bool _rebuildQueued;
-
         private void Wire()
         {
-            if (_sectionWired) return;
-            _sectionWired = true;
+            if (_wired || _detached) return;
+            _wired = true;
             if (App.Groups != null) App.Groups.GroupsChanged += QueueRebuild;
             PathStatus.Changed += QueueRebuild;
         }
 
         private void Unwire()
         {
-            if (!_sectionWired) return;
-            _sectionWired = false;
+            if (!_wired) return;
+            _wired = false;
             if (App.Groups != null) App.Groups.GroupsChanged -= QueueRebuild;
             PathStatus.Changed -= QueueRebuild;
         }
 
-        /// <summary>Release this section's subscriptions. Called by the pane, because a pane hosted in
-        /// an HwndSource never raises Unloaded.</summary>
-        public void Detach() { Unwire(); }
+        /// <summary>Release this section for good. Called by the pane, because a pane hosted in an
+        /// HwndSource never raises Unloaded. A redraw that is still queued finds the section detached and
+        /// does nothing.</summary>
+        public void Detach()
+        {
+            _detached = true;
+            Unwire();
+        }
 
+        // Normal priority: the redraw shows what a person just did, and lower priorities wait for as long as
+        // the mouse keeps moving.
         private void QueueRebuild()
         {
-            if (_rebuildQueued) return;
+            if (_rebuildQueued || _detached) return;
             _rebuildQueued = true;
             Dispatcher.BeginInvoke(new Action(() =>
             {
                 _rebuildQueued = false;
-                if (_navigate != null) Build(_navigate);
-            }), System.Windows.Threading.DispatcherPriority.Background);
+                if (!_detached && _navigate != null) Rebuild();
+            }), DispatcherPriority.Normal);
         }
 
         public void Build(Action<string> navigate)
         {
+            if (_detached) return;
             _navigate = navigate;
             Wire();
-            Root.Children.Clear();
-            _adorners.Clear();
-            _tabOfButton.Clear();
-            if (App.Groups == null) return;
-
-            var groups = App.Groups.Groups;
-            for (int i = 0; i < groups.Count; i++)
-            {
-                AddGroup(groups[i]);
-                if (i < groups.Count - 1) Root.Children.Add(UiHelpers.MakeSeparator());
-            }
-            if (groups.Count == 0) Root.Children.Add(BuildAddGroupRow());
+            Rebuild();
         }
 
-        private void Rebuild() { Build(_navigate); }
-
-        private void AddGroup(PinnedGroup group)
+        /// <summary>While the pane is searching, closed groups have their rows too, and a header stays when one
+        /// of them matches.</summary>
+        internal void SetSearching(bool searching)
         {
-            group.Expanded = UiState.GetExpanded("group:" + group.FolderPath, group.Expanded);
-            var items = new StackPanel();
-            RotateTransform chevron;
-            FrameworkElement header = group.Tabs.Count > 1
-                ? BuildTabRow(group, items, out chevron)
-                : BuildSingleHeader(group, items, out chevron);
+            _searching = searching;
+            if (!searching) return;
+            foreach (var block in _blocks.Values)
+                if (!block.Filled) FillRows(block);
+        }
 
-            // active tab pins (folders and files alike; files open, folders navigate)
-            var active = group.Active;
-            if (active != null)
+        // Brings the section in line with the groups. Whatever still shows the same thing stays on screen.
+        private void Rebuild()
+        {
+            if (App.Groups == null) return;
+            var blocks = new Dictionary<string, GroupBlock>(StringComparer.OrdinalIgnoreCase);
+            var wanted = new List<UIElement>();
+            foreach (var group in App.Groups.Groups)
             {
-                var capturedTab = active;
-                var pinCtx = new PinDropContext
-                {
-                    GroupName = GroupStore.DisplayName(group),
-                    PinHere = paths => PinPathsToTab(capturedTab, paths)
-                };
-                foreach (var pin in active.Items)
-                {
-                    var captured = pin;
-                    var node = new FolderTreeNode(pin.DisplayName, pin.TargetPath, pin.Exists, _navigate, 0,
-                        captured.IsFile, null, pinCtx);
-                    node.Row.ContextMenu = BuildPinMenu(group, active, captured);
-                    WirePinDragSource(node.Row, captured);
-                    items.Children.Add(node);
-                }
+                GroupBlock block;
+                if (!_blocks.TryGetValue(group.FolderPath, out block)) block = NewBlock();
+                Update(block, group);
+                if (wanted.Count > 0) wanted.Add(block.LineAbove);
+                wanted.Add(block.Panel);
+                blocks[group.FolderPath] = block;
             }
-            EnableItemsDrop(items, group);
+            if (wanted.Count == 0)
+                wanted.Add(App.Groups.Notice != null ? UiHelpers.MakeHint(App.Groups.Notice) : BuildAddGroupRow());
+            UiHelpers.SetChildren(Root, wanted);
+            _blocks = blocks;
+            ForgetOldAdorners();
 
-            if (!group.Expanded) { items.Visibility = Visibility.Collapsed; items.MaxHeight = 0; }
-            else chevron.Angle = 90;
+            var pane = SidebarControl.Owning(this);
+            if (pane != null) pane.RowsChanged();
+        }
 
-            // Header and rows go in together, so a group with nothing left after filtering goes away
-            // instead of leaving its name over an empty gap.
-            var block = new StackPanel { Tag = UiHelpers.FilterBlockTag };
-            block.Children.Add(header);
-            block.Children.Add(items);
-            Root.Children.Add(block);
+        private GroupBlock NewBlock()
+        {
+            var block = new GroupBlock();
+            block.Panel.Children.Add(block.Items);
+            EnableItemsDrop(block);
+            return block;
+        }
+
+        private void Update(GroupBlock block, PinnedGroup group)
+        {
+            group.Expanded = UiState.GetExpanded("group:" + group.FolderPath);
+            block.Group = group;
+            block.Tab = group.Active;
+
+            var tabs = group.Tabs.Select(t => t.FolderPath).ToList();
+            if (block.HeaderTabs == null || !block.HeaderTabs.SequenceEqual(tabs)) BuildHeader(block, tabs);
+            if (block.Strip != null) MarkActiveTab(block);
+            if (block.Open != group.Expanded || block.Items.Children.Count == 0) ShowOpen(block, group.Expanded);
+
+            block.Filled = false;
+            if (block.Open || _searching) FillRows(block);
+        }
+
+        private void BuildHeader(GroupBlock block, List<string> tabs)
+        {
+            var before = block.HeaderTabs;
+            if (before != null) block.Panel.Children.RemoveAt(0);
+            block.HeaderTabs = tabs;
+            block.Panel.Children.Insert(0, tabs.Count > 1 ? BuildTabRow(block) : BuildSingleHeader(block));
+            block.Chevron.Angle = block.Open ? 90 : 0;
+
+            // A tab that was just added, moved or renamed is shown whole.
+            int edited = tabs.IndexOf(App.Groups.EditedTab);
+            if (before != null && block.Strip != null && edited >= 0 && !before.Contains(tabs[edited]))
+                block.Strip.Reveal(block.Buttons[edited]);
+        }
+
+        // Another tab became the active one: the strip scrolls to it. A strip that was only built again keeps
+        // its position.
+        private static void MarkActiveTab(GroupBlock block)
+        {
+            var before = block.Marked;
+            var active = block.Buttons[block.Group.ActiveTab];
+            if (active == before) return;
+            if (before != null) before.Mark(false);
+            active.Mark(true);
+            block.Marked = active;
+
+            bool sameTab = before == null ? block.StripPlaced : !block.Buttons.Contains(before) && before.Label == active.Label;
+            if (!sameTab) block.Strip.Reveal(active);
+        }
+
+        private static void ShowOpen(GroupBlock block, bool open)
+        {
+            block.Open = open;
+            block.Items.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
+            block.Items.MaxHeight = open ? double.PositiveInfinity : 0;
+            block.Chevron.BeginAnimation(RotateTransform.AngleProperty, null);
+            block.Chevron.Angle = open ? 90 : 0;
+        }
+
+        private void Toggle(GroupBlock block)
+        {
+            block.Open = block.Group.Expanded = !block.Open;
+            UiState.SetExpanded("group:" + block.Group.FolderPath, block.Open);
+            if (block.Open && !block.Filled) FillRows(block);
+            UiHelpers.ToggleExpand(block.Items, block.Chevron, block.Open);
+        }
+
+        // ---- pin rows ----
+
+        // Folders and files alike; files open, folders navigate. The number in a shortcut's name is left out
+        // of the key, and a pin that only changed places keeps its row.
+        private void FillRows(GroupBlock block)
+        {
+            var pins = new Dictionary<FolderTreeNode, PinnedFolder>();
+            block.Rows.Begin();
+            foreach (var pin in block.Tab.Items)
+            {
+                bool exists = pin.TargetPath.Length > 0 && PathStatus.IsAlive(pin.TargetPath);
+                bool isFile = PathStatus.IsFile(pin.TargetPath);
+                var name = pin.DisplayName;
+                var target = pin.TargetPath;
+                var row = block.Rows.Add(name + "|" + target, exists + "|" + isFile,
+                    () => BuildPinRow(block, name, target, exists, isFile));
+                pins[(FolderTreeNode)row] = pin;
+            }
+            block.Rows.End(block.Items);
+            block.Pins = pins;
+            block.Filled = true;
+        }
+
+        private FolderTreeNode BuildPinRow(GroupBlock block, string name, string target, bool exists, bool isFile)
+        {
+            var context = new PinDropContext
+            {
+                GroupName = GroupStore.DisplayName(block.Group),
+                PinHere = paths => App.Groups.AddPins(block.Tab, paths, null)
+            };
+            var node = new FolderTreeNode(name, target, exists, _navigate, 0, isFile, null, context);
+            UiHelpers.MenuOnOpen(node.Row, m => FillPinMenu(m, block, node, isFile));
+            WirePinDragSource(block, node);
+            return node;
         }
 
         // ---- single-tab header ----
-        private FrameworkElement BuildSingleHeader(PinnedGroup group, StackPanel items, out RotateTransform chevron)
+
+        private FrameworkElement BuildSingleHeader(GroupBlock block)
         {
-            var tab = group.Tabs[0];
             TextBlock label;
-            Grid header = null;
-            header = UiHelpers.BuildHeader(tab.Name,
-                () => { group.Expanded = !group.Expanded; UiState.SetExpanded("group:" + group.FolderPath, group.Expanded); UiHelpers.ToggleExpand(items, ChevronOf(header), group.Expanded); },
-                () => RenameGroupOrTab(group, tab),
-                out chevron, out label);
-            header.ContextMenu = BuildGroupMenu(group, tab);
-            AddPlusButton(header, group);
-            WireGroupDrag(header, group);
-            EnableGroupDrop(header, group);
-            _chevrons[header] = chevron;
+            var header = UiHelpers.BuildHeader(block.Tab.Name, () => Toggle(block), () => RenameGroup(block),
+                out block.Chevron, out label);
+            block.Strip = null;
+            block.Marked = null;
+            UiHelpers.MenuOnOpen(header, m => FillGroupMenu(m, block));
+            AddPlusButton(header, block);
+            WireGroupDrag(header, block);
+            EnableGroupDrop(header, block);
             return header;
         }
 
-        private readonly Dictionary<FrameworkElement, RotateTransform> _chevrons = new Dictionary<FrameworkElement, RotateTransform>();
-        private RotateTransform ChevronOf(FrameworkElement header) { RotateTransform r; return _chevrons.TryGetValue(header, out r) ? r : null; }
-
         // ---- multi-tab row ----
-        private FrameworkElement BuildTabRow(PinnedGroup group, StackPanel items, out RotateTransform chevron)
+
+        private FrameworkElement BuildTabRow(GroupBlock block)
         {
             var grid = new Grid { Margin = new Thickness(6, 6, 8, 2) };
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-            chevron = new RotateTransform(0);
+            block.Chevron = new RotateTransform(0);
             var glyph = new TextBlock
             {
-                Text = "",
+                Text = "\uE76C", // Segoe MDL2 ChevronRight
                 FontFamily = new FontFamily("Segoe MDL2 Assets"),
                 FontSize = 10,
                 Foreground = UiHelpers.AppBrush("ChevronColor"),
                 VerticalAlignment = VerticalAlignment.Center,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 RenderTransformOrigin = new Point(0.5, 0.5),
-                RenderTransform = chevron
+                RenderTransform = block.Chevron
             };
-            var rt = chevron;
             var chevHit = new Border { Width = 18, Background = Brushes.Transparent, Cursor = Cursors.Hand, Child = glyph };
-            chevHit.MouseLeftButtonUp += (s, e) => { group.Expanded = !group.Expanded; UiState.SetExpanded("group:" + group.FolderPath, group.Expanded); UiHelpers.ToggleExpand(items, rt, group.Expanded); };
-            WireGroupDrag(chevHit, group); // drag the chevron to move the whole tab group
+            UiHelpers.OnClick(chevHit, () => Toggle(block));
+            WireGroupDrag(chevHit, block); // drag the chevron to move the whole tab group
             Grid.SetColumn(chevHit, 0);
             grid.Children.Add(chevHit);
 
-            var bar = new StackPanel { Orientation = Orientation.Horizontal };
-            for (int i = 0; i < group.Tabs.Count; i++)
-                bar.Children.Add(BuildTabButton(group, group.Tabs[i], i));
+            BuildStrip(block);
+            Grid.SetColumn(block.Strip, 1);
+            grid.Children.Add(block.Strip);
 
-            var scroller = new ScrollViewer
-            {
-                HorizontalScrollBarVisibility = ScrollBarVisibility.Hidden,
-                VerticalScrollBarVisibility = ScrollBarVisibility.Disabled,
-                Content = bar,
-                Tag = "tabscroll" // SidebarControl's wheel handler routes horizontal scroll here
-            };
-            scroller.AllowDrop = true;
-            scroller.DragOver += (s, e) => OnTabBarDragOver(bar, group, e);
-            scroller.DragLeave += (s, e) => OnTabBarDragLeave(scroller, e);
-            scroller.Drop += (s, e) => OnTabBarDrop(bar, group, e);
-            Grid.SetColumn(scroller, 1);
-            grid.Children.Add(scroller);
-
-            var addTab = new Button
-            {
-                Content = "+",
-                FontSize = 13,
-                FontWeight = FontWeights.Bold,
-                Background = Brushes.Transparent,
-                BorderThickness = new Thickness(0),
-                Foreground = UiHelpers.AppBrush("ChevronColor"),
-                Cursor = Cursors.Hand,
-                Padding = new Thickness(6, 0, 4, 0),
-                VerticalAlignment = VerticalAlignment.Center,
-                ToolTip = "Add tab"
-            };
+            var addTab = PlusButton(13, "Add tab");
             addTab.Click += (s, e) =>
             {
                 var v = TextPrompt.Ask("New tab name", "");
-                if (!string.IsNullOrWhiteSpace(v)) App.Groups.AddTab(group, v);
+                if (v != null) App.Groups.AddTab(block.Group, v);
             };
             Grid.SetColumn(addTab, 2);
             grid.Children.Add(addTab);
 
-            grid.ContextMenu = BuildGroupMenu(group, group.Active);
+            UiHelpers.MenuOnOpen(grid, m => FillGroupMenu(m, block));
             // The row is a drop target for groups (merge) and tabs (move in).
-            EnableGroupDrop(grid, group);
+            EnableGroupDrop(grid, block);
             return grid;
         }
 
-        private FrameworkElement BuildTabButton(PinnedGroup group, PinnedTab tab, int index)
+        private void BuildStrip(GroupBlock block)
         {
-            bool activeTab = index == group.ActiveTab;
-            var text = new TextBlock
-            {
-                Text = tab.Name,
-                FontSize = 12,
-                FontWeight = activeTab ? FontWeights.SemiBold : FontWeights.Normal,
-                Foreground = activeTab ? UiHelpers.AppBrush("TextPrimary") : UiHelpers.AppBrush("TextSecondary"),
-                VerticalAlignment = VerticalAlignment.Center
-            };
-            var underline = new Border
-            {
-                Height = 2,
-                Margin = new Thickness(0, 2, 0, 0),
-                Background = activeTab ? UiHelpers.AppBrush("AccentBrush") : Brushes.Transparent,
-                CornerRadius = new CornerRadius(1)
-            };
-            var stack = new StackPanel { Margin = new Thickness(6, 0, 6, 0) };
-            stack.Children.Add(text);
-            stack.Children.Add(underline);
+            var bar = new StackPanel { Orientation = Orientation.Horizontal };
+            block.Buttons = Enumerable.Range(0, block.Group.Tabs.Count).Select(i => BuildTabButton(block, i)).ToList();
+            foreach (var button in block.Buttons) bar.Children.Add(button);
 
-            var btn = new Border { Background = Brushes.Transparent, Cursor = Cursors.Hand, Child = stack, Tag = "tab" };
-            _tabOfButton[btn] = tab;
-            btn.ContextMenu = BuildTabMenu(group, tab);
+            var strip = new TabStrip { Key = "strip:" + block.Group.FolderPath, Content = bar, AllowDrop = true };
+            strip.DragOver += (s, e) => { strip.ScrollForDrag(e); OnTabBarDragOver(bar, block, e); };
+            strip.DragLeave += (s, e) => OnTabBarDragLeave(strip, e);
+            strip.Drop += (s, e) => OnTabBarDrop(bar, block, e);
+            block.StripPlaced = strip.StartAt(block.Strip == null ? (double?)null : block.Strip.HorizontalOffset);
+            block.Strip = strip;
+        }
+
+        private GroupTab BuildTabButton(GroupBlock block, int index)
+        {
+            var btn = new GroupTab(block, index);
+            UiHelpers.MenuOnOpen(btn, m => FillTabMenu(m, block, btn.Tab));
 
             btn.PreviewMouseLeftButtonDown += (s, e) =>
             {
-                if (e.ClickCount == 2) { e.Handled = true; RenameTab(tab); return; }
+                if (e.ClickCount == 2) { e.Handled = true; RenameTab(btn.Tab); return; }
                 BeginMaybeDrag(btn, e);
             };
             btn.PreviewMouseLeftButtonUp += (s, e) =>
             {
-                // Only the tab the press landed on counts as a click, so releasing over a tab after
-                // pressing somewhere else does not switch to it.
-                if (_maybeDrag && ReferenceEquals(_pressedSource, btn))
-                {
-                    App.Groups.SetActiveTab(group, index);
-                    group.Expanded = true; // clicking a tab while collapsed opens the group on that tab
-                    UiState.SetExpanded("group:" + group.FolderPath, true);
-                    Rebuild();
-                }
+                // Only the tab the press landed on counts as a click. Releasing over a tab after pressing
+                // somewhere else does not switch to it.
+                if (_maybeDrag && ReferenceEquals(_pressedSource, btn)) ShowTab(block, index);
                 EndMaybeDrag();
             };
-            btn.MouseMove += (s, e) =>
-            {
-                if (!DragStarted(btn, e)) return;
-                try
-                {
-                    var data = new DataObject();
-                    data.SetData(TabFormat, new TabRef { GroupFolder = group.FolderPath, TabFolder = tab.FolderPath });
-                    SidebarControl.SuppressAutoHide = true;
-                    // No floating ghost for tabs; the inline placeholder is the preview.
-                    DragDrop.DoDragDrop(btn, data, DragDropEffects.Move);
-                }
-                catch (Exception ex) { Log.Error("tab drag", ex); }
-                finally { SidebarControl.SuppressAutoHide = false; RemoveTabPlaceholder(); }
-            };
-
+            WireTabDrag(btn);
             return btn;
         }
 
-        // ---- add group affordances ----
-        private void AddPlusButton(Grid header, PinnedGroup group)
+        // Clicking a tab of a closed group opens the group on that tab.
+        private void ShowTab(GroupBlock block, int index)
         {
-            var plus = new Button
-            {
-                Content = "+",
-                FontSize = 14,
-                FontWeight = FontWeights.Bold,
-                Opacity = 0,
-                Background = Brushes.Transparent,
-                BorderThickness = new Thickness(0),
-                Foreground = UiHelpers.AppBrush("ChevronColor"),
-                Cursor = Cursors.Hand,
-                Padding = new Thickness(6, 0, 6, 0),
-                VerticalAlignment = VerticalAlignment.Center,
-                ToolTip = "Add group below"
-            };
-            plus.Click += (s, e) => { var v = TextPrompt.Ask("New group name", ""); if (!string.IsNullOrWhiteSpace(v)) App.Groups.CreateGroupAfter(group, v); };
+            UiState.SetExpanded("group:" + block.Group.FolderPath, true);
+            App.Groups.SetActiveTab(block.Group, index);
+            Rebuild();
+        }
+
+        // ---- add group affordances ----
+
+        private void AddPlusButton(Grid header, GroupBlock block)
+        {
+            var plus = PlusButton(14, "Add group below");
+            plus.Opacity = 0;
+            plus.Click += (s, e) => AskForGroupAfter(block);
             header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             Grid.SetColumn(plus, header.ColumnDefinitions.Count - 1);
             header.Children.Add(plus);
@@ -319,7 +383,25 @@ namespace QuickPane.UI
             header.MouseLeave += (s, e) => plus.Opacity = 0;
         }
 
-        private FrameworkElement BuildAddGroupRow()
+        private static Button PlusButton(double size, string tip)
+        {
+            var plus = new Button
+            {
+                Content = "+",
+                FontSize = size,
+                FontWeight = FontWeights.Bold,
+                Background = Brushes.Transparent,
+                BorderThickness = new Thickness(0),
+                Foreground = UiHelpers.AppBrush("ChevronColor"),
+                Cursor = Cursors.Hand,
+                Padding = new Thickness(6, 0, 6, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            UiHelpers.NameButton(plus, tip);
+            return plus;
+        }
+
+        private static FrameworkElement BuildAddGroupRow()
         {
             var btn = new Button
             {
@@ -332,13 +414,12 @@ namespace QuickPane.UI
                 Padding = new Thickness(8, 6, 8, 6),
                 FontSize = 12
             };
-            btn.Click += (s, e) => { var v = TextPrompt.Ask("New group name", ""); if (!string.IsNullOrWhiteSpace(v)) App.Groups.CreateGroup(v); };
+            btn.Click += (s, e) =>
+            {
+                var v = TextPrompt.Ask("New group name", "");
+                if (v != null) App.Groups.CreateGroup(v);
+            };
             return btn;
         }
-    }
-
-    internal static class PinnedFolderExtensions
-    {
-        public static bool IsBrokenSafe(this PinnedFolder f) { return f == null || !f.Exists; }
     }
 }

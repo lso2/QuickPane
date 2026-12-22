@@ -1,110 +1,89 @@
+// RecentFoldersService.cs
+// Purpose: the lists of the Recent section: folders opened in Explorer or the pane, and the items in Windows' own Recent folder, newest first.
+// Reason: the lists are built from hundreds of shortcuts, some to shares that no longer answer, and are built on a background thread.
+// Defines: RecentKind, RecentFoldersService.
+// Doc: docs/notes/QuickPane/Services/RecentFoldersService.cs.md
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Threading;
+using Microsoft.Win32;
 using QuickPane.Models;
 
 namespace QuickPane.Services
 {
+    /// <summary>A tab of the Recent section.</summary>
+    public enum RecentKind { All, Folders, Files }
+
     /// <summary>
-    /// Surfaces recently used items from %APPDATA%\Microsoft\Windows\Recent plus folders navigated
-    /// through QuickPane. All scanning (shortcut resolution, existence checks) runs on the background
-    /// worker: the Recent folder routinely holds hundreds of .lnk files, some pointing at dead
-    /// network targets, and resolving those on the UI thread stalled the input queue shared with
-    /// Explorer. Shortcuts are resolved newest-first and resolution stops once the list is full, so
-    /// the cost is bounded by the visible count rather than the folder size. RecentsChanged is always
-    /// raised on the UI thread.
+    /// Everything runs in order on the recents thread. RecentsChanged is raised on the UI thread, when a
+    /// list is different from the last one. Each list has its own rows, up to the profile's recents count.
     /// </summary>
     public sealed class RecentFoldersService : IDisposable
     {
         public event Action RecentsChanged;
 
-        public IReadOnlyList<PinnedFolder> Items { get { return _items; } }
+        /// <summary>The rows of a tab, newest first.</summary>
+        public IReadOnlyList<PinnedFolder> Items(RecentKind kind) { return _lists[(int)kind]; }
+
+        /// <summary>The line of text for a Files tab that stays empty: what stops Windows from recording opened files.
+        /// Null when Windows records them.</summary>
+        public string FilesNotice { get { return _filesNotice; } }
+
+        /// <summary>A folder opened in Explorer or the pane.</summary>
+        private sealed class Visit
+        {
+            public string Path;
+            public DateTime When;   // UTC
+        }
+
+        private const int MaxVisits = 50;
+        private const int RepeatSeconds = 10;
 
         private readonly SettingsStore _settings;
-        private readonly string _recentDir;
-        private readonly string _appRecentFile;
-        private readonly List<string> _appRecent = new List<string>(); // folders navigated via QuickPane
-        private List<PinnedFolder> _items = new List<PinnedFolder>();
+        private readonly string _recentDir;       // Windows' own
+        private readonly string _visitsFile;
+        private readonly List<Visit> _visits = new List<Visit>();   // newest first, for the recents thread
+        private readonly LinkTargets _links = new LinkTargets();    // for the recents thread
+        private volatile List<PinnedFolder>[] _lists = NewLists();
+        private volatile string _filesNotice;
+        private int _cap;
         private FileSystemWatcher _watcher;
         private Timer _debounce;
-        private readonly object _gate = new object();
-        private int _rescanQueued; // coalesces queued background rescans
+        private int _rescanQueued;                // several requests turn into 1 scan
+
+        private static readonly string AppData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
 
         public RecentFoldersService(SettingsStore settings)
+            : this(settings, Path.Combine(AppData, @"Microsoft\Windows\Recent"), Path.Combine(AppData, @"QuickPane\recent.txt"))
+        {
+        }
+
+        /// <summary>The service with other places for its 2 sources. The tests use folders of their own.</summary>
+        internal RecentFoldersService(SettingsStore settings, string recentDir, string visitsFile)
         {
             _settings = settings;
-            var appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
-            _recentDir = Path.Combine(appData, @"Microsoft\Windows\Recent");
-            _appRecentFile = Path.Combine(appData, @"QuickPane\recent.txt");
+            _recentDir = recentDir;
+            _visitsFile = visitsFile;
+            _cap = settings.Current.RecentsMaxCount;
         }
 
-        /// <summary>Record a folder the user just opened through QuickPane. Safe to call from any
-        /// thread; the existence check and file write happen on the worker.</summary>
-        public void RecordNavigation(string path)
+        private static List<PinnedFolder>[] NewLists()
         {
-            if (string.IsNullOrEmpty(path)) return;
-            WorkQueue.Post(() => RecordCore(path));
-        }
-
-        private void RecordCore(string path)
-        {
-            try
-            {
-                if (!Directory.Exists(path)) return;
-                bool changed;
-                lock (_gate)
-                {
-                    if (_appRecent.Count > 0 && string.Equals(_appRecent[0], path, StringComparison.OrdinalIgnoreCase))
-                    {
-                        changed = false; // already the most recent; nothing to do
-                    }
-                    else
-                    {
-                        _appRecent.RemoveAll(p => string.Equals(p, path, StringComparison.OrdinalIgnoreCase));
-                        _appRecent.Insert(0, path);
-                        while (_appRecent.Count > 50) _appRecent.RemoveAt(_appRecent.Count - 1);
-                        SaveAppRecent();
-                        changed = true;
-                    }
-                }
-                if (changed) RescanCore();
-            }
-            catch (Exception ex) { Log.Error("record navigation", ex); }
-        }
-
-        private void LoadAppRecent()
-        {
-            try
-            {
-                if (!File.Exists(_appRecentFile)) return;
-                lock (_gate)
-                {
-                    _appRecent.Clear();
-                    foreach (var line in File.ReadAllLines(_appRecentFile))
-                        if (!string.IsNullOrWhiteSpace(line)) _appRecent.Add(line.Trim());
-                }
-            }
-            catch (Exception ex) { Log.Error("load app recent", ex); }
-        }
-
-        private void SaveAppRecent()
-        {
-            try
-            {
-                Directory.CreateDirectory(Path.GetDirectoryName(_appRecentFile));
-                File.WriteAllLines(_appRecentFile, _appRecent);
-            }
-            catch (Exception ex) { Log.Error("save app recent", ex); }
+            return new[] { new List<PinnedFolder>(), new List<PinnedFolder>(), new List<PinnedFolder>() };
         }
 
         public void Start()
         {
-            WorkQueue.Post(() =>
+            _settings.Changed += OnSettingsChanged;
+            PathStatus.Changed += Rescan;   // a share went away, or it is back
+            _debounce = new Timer(_ => Rescan(), null, Timeout.Infinite, Timeout.Infinite);
+            WorkQueue.PostRecents(() =>
             {
-                LoadAppRecent();
-                RescanCore();
+                LoadVisits();
+                Scan();
             });
             try
             {
@@ -125,135 +104,214 @@ namespace QuickPane.Services
             }
         }
 
-        /// <summary>Queue a rescan on the worker. Multiple queued requests coalesce into one.</summary>
+        private void OnFsEvent(object sender, FileSystemEventArgs e)
+        {
+            _debounce.Change(300, Timeout.Infinite);
+        }
+
+        // The number of rows is a setting, and each profile has its own.
+        private void OnSettingsChanged(object sender, EventArgs e)
+        {
+            if (_settings.Current.RecentsMaxCount == _cap) return;
+            _cap = _settings.Current.RecentsMaxCount;
+            Rescan();
+        }
+
+        /// <summary>Queue a scan. Several requests that are still waiting turn into one.</summary>
         public void Rescan()
         {
             if (Interlocked.Exchange(ref _rescanQueued, 1) == 1) return;
-            WorkQueue.Post(() =>
+            WorkQueue.PostRecents(() =>
             {
                 Interlocked.Exchange(ref _rescanQueued, 0);
-                RescanCore();
+                Scan();
             });
         }
 
-        // Runs on the worker only.
-        private void RescanCore()
+        // ---- folders opened in Explorer or the pane ----------------------------
+
+        /// <summary>Record a folder that was just opened. Safe to call from any thread.</summary>
+        public void RecordNavigation(string path)
         {
-            var result = new List<PinnedFolder>();
-            try
+            if (string.IsNullOrEmpty(path) || ShellFolders.NeedsShell(path)) return;
+            var when = DateTime.UtcNow;
+            PathStatus.AfterCheck(path, there =>
             {
-                int cap = _settings.Current.RecentsMaxCount;
-
-                List<string> appSnapshot;
-                lock (_gate) appSnapshot = _appRecent.ToList();
-                var appItems = new List<PinnedFolder>();
-                foreach (var p in appSnapshot)
-                {
-                    if (!SafeDirExists(p)) continue;
-                    appItems.Add(new PinnedFolder { DisplayName = Leaf(p), TargetPath = p, LinkPath = null, Exists = true, IsFile = false });
-                    if (appItems.Count >= cap) break;
-                }
-
-                var recentItems = new List<PinnedFolder>();
-                if (Directory.Exists(_recentDir))
-                {
-                    // Newest first by link write time (cheap metadata), then resolve only until the
-                    // list is full. This keeps a 500-link Recent folder from costing 500 COM loads.
-                    var byTime = new List<Tuple<DateTime, string>>();
-                    foreach (var lnk in Directory.GetFiles(_recentDir, "*.lnk"))
-                    {
-                        DateTime when;
-                        try { when = File.GetLastWriteTimeUtc(lnk); }
-                        catch { when = DateTime.MinValue; }
-                        byTime.Add(Tuple.Create(when, lnk));
-                    }
-                    byTime.Sort((a, b) => b.Item1.CompareTo(a.Item1));
-
-                    int budget = Math.Max(cap * 3, 60); // resolution attempts, not results
-                    foreach (var entry in byTime)
-                    {
-                        if (recentItems.Count >= cap || budget-- <= 0) break;
-
-                        string target;
-                        try { target = ShellLink.ResolveTarget(entry.Item2); }
-                        catch { continue; }
-                        if (string.IsNullOrEmpty(target)) continue;
-
-                        bool isDir = false, isFile = false;
-                        try { isDir = Directory.Exists(target); if (!isDir) isFile = File.Exists(target); }
-                        catch { continue; }
-                        if (!isDir && !isFile) continue;
-
-                        recentItems.Add(new PinnedFolder
-                        {
-                            DisplayName = Leaf(target),
-                            TargetPath = target,
-                            LinkPath = entry.Item2,
-                            Exists = true,
-                            IsFile = isFile
-                        });
-                    }
-                }
-
-                // Folders opened through QuickPane come first, then the Windows Recent items.
-                result = appItems.Concat(recentItems)
-                    .GroupBy(p => p.TargetPath, StringComparer.OrdinalIgnoreCase)
-                    .Select(g => g.First())
-                    .Take(cap)
-                    .ToList();
-            }
-            catch (Exception ex)
-            {
-                Log.Error("recents rescan failed", ex);
-            }
-
-            lock (_gate) { _items = result; }
-            WorkQueue.PostUI(() => { RecentsChanged?.Invoke(); });
+                if (there && !PathStatus.IsFile(path)) WorkQueue.PostRecents(() => Record(path, when));
+            });
         }
 
+        private void Record(string path, DateTime when)
+        {
+            path = PathStatus.WithoutTrailingSlash(path);
+            // The pane and RecentTracker both report a folder that was opened with a click.
+            if (_visits.Count > 0 && Same(_visits[0].Path, path) && (when - _visits[0].When).TotalSeconds < RepeatSeconds) return;
+
+            _visits.RemoveAll(v => Same(v.Path, path));
+            int at = _visits.FindIndex(v => v.When <= when);
+            _visits.Insert(at < 0 ? _visits.Count : at, new Visit { Path = path, When = when });
+            if (_visits.Count > MaxVisits) _visits.RemoveRange(MaxVisits, _visits.Count - MaxVisits);
+            SaveVisits();
+            Scan();
+        }
+
+        // Lines of "path|time". A line without a time is from before 3.13.0. Its folder was opened when the file
+        // was written or earlier.
+        private void LoadVisits()
+        {
+            try
+            {
+                if (!File.Exists(_visitsFile)) return;
+                var written = File.GetLastWriteTimeUtc(_visitsFile);
+                foreach (var line in File.ReadAllLines(_visitsFile))
+                {
+                    if (string.IsNullOrWhiteSpace(line)) continue;
+                    int bar = line.LastIndexOf('|');
+                    var visit = new Visit { Path = (bar < 0 ? line : line.Substring(0, bar)).Trim(), When = written };
+                    DateTime when;
+                    if (bar >= 0 && DateTime.TryParse(line.Substring(bar + 1), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out when))
+                        visit.When = when;
+                    _visits.Add(visit);
+                }
+            }
+            catch (Exception ex) { Log.Error("load the opened folders", ex); }
+        }
+
+        private void SaveVisits()
+        {
+            try { TextFile.Replace(_visitsFile, _visits.Select(v => v.Path + "|" + v.When.ToString("o", CultureInfo.InvariantCulture))); }
+            catch (Exception ex) { Log.Error("save the opened folders", ex); }
+        }
+
+        // ---- building the lists ------------------------------------------------
+
+        private void Scan()
+        {
+            List<PinnedFolder>[] found;
+            try { found = Build(_settings.Current.RecentsMaxCount); }
+            catch (Exception ex)
+            {
+                Log.Error("recents scan failed", ex);
+                return; // the last lists stay
+            }
+            var notice = ReadFilesNotice();
+            bool same = notice == _filesNotice && Describe(found) == Describe(_lists);
+            _filesNotice = notice;
+            _lists = found;
+            if (!same) WorkQueue.PostUI(() => { RecentsChanged?.Invoke(); });
+        }
+
+        // The opened folders and Windows' shortcuts are walked together from the newest on, until every list is full.
+        private List<PinnedFolder>[] Build(int cap)
+        {
+            var lists = NewLists();
+            var all = lists[(int)RecentKind.All];
+            var folders = lists[(int)RecentKind.Folders];
+            var files = lists[(int)RecentKind.Files];
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var links = WindowsLinks();
+            int v = 0, l = 0;
+            while ((v < _visits.Count || l < links.Count) && (folders.Count < cap || files.Count < cap))
+            {
+                string path;
+                bool? isFile = false;
+                if (l == links.Count || (v < _visits.Count && _visits[v].When >= links[l].LastWriteTimeUtc)) path = _visits[v++].Path;
+                else path = PathStatus.WithoutTrailingSlash(_links.Of(links[l++], out isFile));
+
+                if (path.Length == 0 || !seen.Add(path)) continue;
+                bool file;
+                if (!IsThere(path, isFile, out file)) continue;
+                var row = new PinnedFolder { DisplayName = Leaf(path), TargetPath = path, IsFile = file };
+                if (all.Count < cap) all.Add(row);
+                var own = file ? files : folders;
+                if (own.Count < cap) own.Add(row);
+            }
+            return lists;
+        }
+
+        // A policy and a setting of Windows stop it from adding opened files to its Recent folder.
+        private static string ReadFilesNotice()
+        {
+            if (IsSet(Registry.CurrentUser, @"Policies\Explorer", "NoRecentDocsHistory", 1) ||
+                IsSet(Registry.LocalMachine, @"Policies\Explorer", "NoRecentDocsHistory", 1))
+                return "Windows records no opened files on this PC. The policy NoRecentDocsHistory is on.";
+            if (IsSet(Registry.CurrentUser, @"Explorer\Advanced", "Start_TrackDocs", 0))
+                return "Windows records no opened files on this PC. \"Show recently opened items\" is off in its settings.";
+            return null;
+        }
+
+        private static bool IsSet(RegistryKey root, string key, string name, int value)
+        {
+            try
+            {
+                using (var k = root.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\" + key))
+                    return k != null && Equals(k.GetValue(name), value);
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is System.Security.SecurityException) { return false; }
+        }
+
+        private List<FileInfo> WindowsLinks()
+        {
+            var dir = new DirectoryInfo(_recentDir);
+            if (!dir.Exists) return new List<FileInfo>();
+            var links = dir.EnumerateFiles("*.lnk").OrderByDescending(f => f.LastWriteTimeUtc).ToList();
+            _links.KeepOnly(links);
+            return links;
+        }
+
+        // A fixed disk is asked now. A share can take many seconds to answer: its last answer is used, and a new
+        // one that is different starts another scan.
+        private static bool IsThere(string path, bool? storedKind, out bool isFile)
+        {
+            if (!PathStatus.IsLocalDisk(path))
+            {
+                if (storedKind.HasValue) PathStatus.SeedKind(path, storedKind.Value);
+                isFile = PathStatus.IsFile(path);
+                return PathStatus.IsAlive(path);
+            }
+            isFile = false;
+            try { isFile = (File.GetAttributes(path) & FileAttributes.Directory) == 0; }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is ArgumentException || ex is NotSupportedException) { return false; }
+            return true;
+        }
+
+        // What the rows show.
+        private static string Describe(List<PinnedFolder>[] lists)
+        {
+            return string.Join("\n", lists.Select(list => string.Join("|", list.Select(i => i.TargetPath + ">" + i.IsFile))));
+        }
+
+        /// <summary>Take an item off every list. Windows' shortcuts to it are removed with it.</summary>
         public void RemoveFromRecents(PinnedFolder item)
         {
-            WorkQueue.Post(() =>
+            WorkQueue.PostRecents(() =>
             {
                 try
                 {
-                    if (!string.IsNullOrEmpty(item.LinkPath) && File.Exists(item.LinkPath)) File.Delete(item.LinkPath);
-                    lock (_gate)
+                    if (_visits.RemoveAll(v => Same(v.Path, item.TargetPath)) > 0) SaveVisits();
+                    foreach (var link in WindowsLinks())
                     {
-                        if (_appRecent.RemoveAll(p => string.Equals(p, item.TargetPath, StringComparison.OrdinalIgnoreCase)) > 0)
-                            SaveAppRecent();
+                        bool? kind;
+                        if (Same(PathStatus.WithoutTrailingSlash(_links.Of(link, out kind)), item.TargetPath)) link.Delete();
                     }
-                    RescanCore();
                 }
-                catch (Exception ex) { Log.Error("remove recent failed", ex); }
+                catch (Exception ex) { Log.Error("remove from the recents", ex); }
+                Scan();
             });
         }
 
-        private static bool SafeDirExists(string path)
-        {
-            try { return Directory.Exists(path); } catch { return false; }
-        }
+        private static bool Same(string a, string b) { return string.Equals(a, b, StringComparison.OrdinalIgnoreCase); }
 
         private static string Leaf(string path)
         {
-            try
-            {
-                var trimmed = path.TrimEnd('\\', '/');
-                var leaf = Path.GetFileName(trimmed);
-                return string.IsNullOrEmpty(leaf) ? trimmed : leaf;
-            }
-            catch { return path; }
-        }
-
-        private void OnFsEvent(object sender, FileSystemEventArgs e)
-        {
-            if (_debounce == null)
-                _debounce = new Timer(_ => Rescan(), null, Timeout.Infinite, Timeout.Infinite);
-            _debounce.Change(300, Timeout.Infinite);
+            var leaf = Path.GetFileName(path);
+            return string.IsNullOrEmpty(leaf) ? path : leaf;
         }
 
         public void Dispose()
         {
+            _settings.Changed -= OnSettingsChanged;
+            PathStatus.Changed -= Rescan;
             try { _watcher?.Dispose(); } catch { }
             try { _debounce?.Dispose(); } catch { }
         }

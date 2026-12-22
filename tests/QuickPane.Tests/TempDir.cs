@@ -6,6 +6,7 @@
 // Doc: docs/notes/tests/QuickPane.Tests/TempDir.cs.md
 using System;
 using System.IO;
+using QuickPane.Services;
 
 namespace QuickPane.Tests
 {
@@ -23,6 +24,7 @@ namespace QuickPane.Tests
 
         public void Dispose()
         {
+            WorkQueue.Finish(10000); // settings and lists are written in the background, and a late write makes the folder again
             try { if (Directory.Exists(Path)) Directory.Delete(Path, true); } catch { /* best effort cleanup */ }
         }
     }

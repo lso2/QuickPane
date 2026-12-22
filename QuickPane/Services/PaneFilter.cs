@@ -1,20 +1,20 @@
+// PaneFilter.cs
+// Purpose: the text typed into one pane's search box, and the test a row's name has to pass.
+// Reason: each pane has its own text. Typing in one window leaves the other panes and the next dialog as they are.
+// Defines: PaneFilter.
+// Doc: docs/notes/QuickPane/Services/PaneFilter.cs.md
 using System;
 
 namespace QuickPane.Services
 {
-    /// <summary>
-    /// The live filter text typed into the pane's search box. One value shared by every pane, so typing
-    /// in one Explorer window's box filters that pane and the setting is not duplicated per section.
-    /// Sections do not read it while building; the pane applies it to the rows it has already built,
-    /// which keeps the filter out of every section's construction path.
-    /// </summary>
-    internal static class PaneFilter
+    /// <summary>Sections do not read this while building. The pane applies it to the rows they have built.</summary>
+    internal sealed class PaneFilter
     {
-        private static string _text = "";
+        private string _text = "";
 
-        public static event Action Changed;
+        public event Action Changed;
 
-        public static string Text
+        public string Text
         {
             get { return _text; }
             set
@@ -27,10 +27,10 @@ namespace QuickPane.Services
             }
         }
 
-        public static bool Active { get { return _text.Length > 0; } }
+        public bool Active { get { return _text.Length > 0; } }
 
         /// <summary>True when a row's label should stay visible. An empty filter matches everything.</summary>
-        public static bool Matches(string label)
+        public bool Matches(string label)
         {
             if (_text.Length == 0) return true;
             if (string.IsNullOrEmpty(label)) return false;

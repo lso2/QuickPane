@@ -1,3 +1,8 @@
+// ShortcutRepair.cs
+// Purpose: keeps a Start menu shortcut that points at this executable, and makes a desktop shortcut on request.
+// Reason: without a shortcut the only way back into the app is reinstalling it.
+// Defines: ShortcutRepair.
+// Doc: docs/notes/QuickPane/Services/ShortcutRepair.cs.md
 using System;
 using System.IO;
 
@@ -38,8 +43,7 @@ namespace QuickPane.Services
             }
         }
 
-        /// <summary>Create or correct the Start menu shortcut. Runs on the background worker because it
-        /// touches the shell and the profile folder, neither of which belongs on the UI thread.</summary>
+        /// <summary>Create or correct the Start menu shortcut, on a background thread.</summary>
         public static void EnsureStartMenu()
         {
             WorkQueue.Post(() =>

@@ -10,8 +10,8 @@ using System.IO;
 namespace QuickPane.Services
 {
     /// <summary>Process names whose file dialogs open with a beside pane, one per line in
-    /// %APPDATA%\QuickPane\besideapps.txt. Only an app whose dialog put its controls back at the same size
-    /// is added; a width change under the pane stays a session-only entry in DialogPaneWatcher.</summary>
+    /// %APPDATA%\QuickPane\besideapps.txt. An app is added when its dialog put its controls back more than
+    /// 8 times in 3 seconds with no change of its own size.</summary>
     internal static class BesideApps
     {
         private static readonly object Gate = new object();
@@ -75,18 +75,10 @@ namespace QuickPane.Services
             return n;
         }
 
-        // Temp file then replace, the same pattern SettingsStore uses for settings.json.
         private static void Save()
         {
-            try
-            {
-                if (_file == null) return;
-                Directory.CreateDirectory(Path.GetDirectoryName(_file));
-                var tmp = _file + ".tmp";
-                File.WriteAllLines(tmp, Names);
-                if (File.Exists(_file)) File.Replace(tmp, _file, null);
-                else File.Move(tmp, _file);
-            }
+            if (_file == null) return;
+            try { TextFile.Replace(_file, Names); }
             catch (Exception ex) { Log.Info("writing besideapps.txt failed: " + ex.Message); }
         }
     }

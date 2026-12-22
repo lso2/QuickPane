@@ -1,64 +1,49 @@
+// ShellRootSection.cs
+// Purpose: a section with one shell location in it, Network or Linux, as a row that opens it and expands to what is inside.
+// Reason: both are the root of a tree that Windows lists, and differ only in their name, path and icon.
+// Defines: ShellRootSection.
+// Doc: docs/notes/QuickPane/UI/ShellRootSection.cs.md
 using System;
-using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Media;
 using QuickPane.Services;
 using NM = QuickPane.Interop.NativeMethods;
 
 namespace QuickPane.UI
 {
-    /// <summary>
-    /// A shell-root section such as Network or Linux. It renders a collapsible, renamable section
-    /// header and one root node that navigates on click and, where the root is a real filesystem path
-    /// (Linux at \\wsl$), expands to its children like a pinned folder.
-    /// </summary>
     internal sealed class ShellRootSection : UserControl
     {
         private readonly string _type;
         private readonly string _defaultTitle;
         private readonly string _rootPath;
-        private readonly bool _isLinux;
-        private readonly StackPanel _root = new StackPanel();
-        private bool _expanded = true;
+        private readonly SectionFrame _frame;
+        private Action<string> _navigate;
 
-        public ShellRootSection(string type, string defaultTitle, string rootPath, bool isLinux)
+        public ShellRootSection(string type, string defaultTitle, string rootPath)
         {
             _type = type;
             _defaultTitle = defaultTitle;
             _rootPath = rootPath;
-            _isLinux = isLinux;
+            var root = new StackPanel();
             Focusable = false;
-            Content = _root;
+            Content = root;
+            _frame = new SectionFrame(root, type, defaultTitle, FillRows);
         }
 
         public void Build(Action<string> navigate)
         {
-            _root.Children.Clear();
-            var items = new StackPanel();
+            _navigate = navigate;
+            _frame.Refresh();
+        }
 
-            RotateTransform chevron = null;
-            TextBlock label;
-            _expanded = UiState.GetExpanded("section:" + _type);
-            var header = UiHelpers.BuildHeader(
-                RecentsSection.SectionTitle(_type, _defaultTitle),
-                () => { _expanded = !_expanded; UiState.SetExpanded("section:" + _type, _expanded); UiHelpers.ToggleExpand(items, chevron, _expanded); },
-                () => RecentsSection.RenameSectionPrompt(_type, _defaultTitle),
-                out chevron, out label);
-            header.ContextMenu = RecentsSection.SectionMenu(_type, _defaultTitle);
+        internal void SetSearching(bool searching) { _frame.SetSearching(searching); }
 
-            var icon = _isLinux
-                ? IconHelper.GetIcon(_rootPath, true, false)
-                : IconHelper.GetSpecialFolderIcon(NM.CSIDL_NETWORK);
-
-            var node = new FolderTreeNode(RecentsSection.SectionTitle(_type, _defaultTitle),
-                _rootPath, true, navigate, 0, false, icon);
-            items.Children.Add(node);
-
-            if (_expanded) chevron.Angle = 90;
-            else { items.Visibility = Visibility.Collapsed; items.MaxHeight = 0; }
-
-            _root.Children.Add(header);
-            _root.Children.Add(items);
+        private void FillRows()
+        {
+            if (_frame.Items.Children.Count > 0) return;
+            Action<Image> icon = null;
+            if (_type == "network") icon = i => IconHelper.ShowSpecialIcon(i, NM.CSIDL_NETWORK);
+            _frame.Items.Children.Add(new FolderTreeNode(SectionFrame.Title(_type, _defaultTitle),
+                _rootPath, true, _navigate, 0, showIcon: icon));
         }
 
         public static bool WslPresent()

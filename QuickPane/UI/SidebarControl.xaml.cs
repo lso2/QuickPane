@@ -1,7 +1,8 @@
 // SidebarControl.xaml.cs
-// Purpose: the pane's root control: builds the sections, rebuilds on data and settings changes, collapse and resize.
+// Purpose: the pane's root control: builds the sections, rebuilds on settings and theme changes, profile tabs, collapse and resize.
 // Reason: every host (Explorer window, beside window, dialog, desktop dock) shows this one control.
-// Defines: SidebarControl (partial). Keyboard navigation is in SidebarControl.Keyboard.cs.
+// Defines: SidebarControl (owner of the partial set).
+// Set: SidebarControl.xaml.cs, SidebarControl.Filter.cs, SidebarControl.Keyboard.cs, SidebarControl.Wheel.cs.
 // Doc: docs/notes/QuickPane/UI/SidebarControl.xaml.cs.md
 using System;
 using System.Diagnostics;
@@ -11,26 +12,33 @@ using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Interop;
 using System.Windows.Media;
-using System.Windows.Media.Animation;
-using QuickPane.Models;
+using System.Windows.Threading;
 using QuickPane.Services;
 using NM = QuickPane.Interop.NativeMethods;
 
 namespace QuickPane.UI
 {
     /// <summary>
-    /// Root of the embedded sidebar. Builds the three sections in the order from settings, opens the
-    /// real Settings window from its gear button, and rebuilds when groups, recents, theme, or settings
-    /// change. One instance lives per Explorer window.
+    /// Root of the embedded sidebar. Builds the sections in the order from settings, opens the real
+    /// Settings window from its gear button, and rebuilds when the theme or a setting it draws changes.
+    /// Each section redraws itself when its own data changes. One instance per Explorer window.
     /// </summary>
     public partial class SidebarControl : UserControl
     {
         private Action<string> _navigate;
+        private bool _wired;
+        private bool _detached;
+        private bool _updateQueued;
+        private string _sectionsShow;
 
         /// <summary>Process name of the app whose file dialog hosts this pane, or null in an Explorer
         /// window. The per-app sections exist only to answer "where does this app save", which an
         /// Explorer window has no answer to, so they are built only when this is set.</summary>
         public string HostApp { get; set; }
+
+        /// <summary>The Explorer window this pane is in or beside, or zero in a file dialog and in the desktop
+        /// dock.</summary>
+        public IntPtr HostWindow { get; set; }
 
         /// <summary>The pane a row belongs to, found by walking up from the row. A row is built before it
         /// is in the tree, so anything that depends on the host app has to ask at the moment it is
@@ -41,11 +49,10 @@ namespace QuickPane.UI
             {
                 var sb = d as SidebarControl;
                 if (sb != null) return sb;
-                d = System.Windows.Media.VisualTreeHelper.GetParent(d) ?? LogicalTreeHelper.GetParent(d);
+                d = VisualTreeHelper.GetParent(d) ?? LogicalTreeHelper.GetParent(d);
             }
             return null;
         }
-        private bool _wired;
 
         /// <summary>Set while a drag or a context menu is active anywhere in a pane, so the desktop
         /// dock does not auto-collapse out from under the user mid-interaction.</summary>
@@ -54,16 +61,11 @@ namespace QuickPane.UI
         public SidebarControl()
         {
             InitializeComponent();
-            // Guaranteed-opaque base layer, so the sidebar is visible even if a themed brush
-            // ever fails to resolve. The themed Border paints on top of this when it resolves.
-            bool dark = App.Theme != null && App.Theme.IsDark;
-            Background = new SolidColorBrush(dark
-                ? Color.FromRgb(0x20, 0x20, 0x20)
-                : Color.FromRgb(0xF3, 0xF3, 0xF3));
 
             AddHandler(ContextMenuOpeningEvent, new ContextMenuEventHandler((s, e) => SuppressAutoHide = true), true);
             AddHandler(ContextMenuClosingEvent, new ContextMenuEventHandler((s, e) => SuppressAutoHide = false), true);
             WireKeyboard();
+            _filter.Changed += QueueFilter;
 
             PreviewMouseWheel += OnWheel;
             Loaded += (s, e) => { Wire(); HookHWheel(); };
@@ -74,43 +76,35 @@ namespace QuickPane.UI
         {
             _navigate = navigate;
             Wire();
-            BuildSections();
+            UpdateFromSettings();
         }
-
-        // Groups/recents/drive changes are handled inside their own sections, so a navigation that
-        // touches Recent no longer rebuilds every section of every open sidebar. Only theme and
-        // settings changes rebuild the whole pane, and those rebuilds are coalesced: a save fires
-        // once per control but the pane is rebuilt once per pump.
-        private bool _rebuildQueued;
 
         private void Wire()
         {
-            if (_wired) return;
+            if (_wired || _detached) return;
             _wired = true;
-            if (App.Theme != null) App.Theme.ThemeChanged += OnDataChanged;
+            if (App.Theme != null) App.Theme.ThemeChanged += OnThemeChanged;
             if (App.Settings != null) App.Settings.Changed += OnSettingsChanged;
-            SshfsService.MountStatusChanged += OnSshMountChanged;
-            PaneFilter.Changed += OnFilterChanged;
+            ShellChanges.FolderChanged += OnFolderChanged;
         }
 
         private void Unwire()
         {
             if (!_wired) return;
             _wired = false;
-            if (App.Theme != null) App.Theme.ThemeChanged -= OnDataChanged;
+            if (App.Theme != null) App.Theme.ThemeChanged -= OnThemeChanged;
             if (App.Settings != null) App.Settings.Changed -= OnSettingsChanged;
-            SshfsService.MountStatusChanged -= OnSshMountChanged;
-            PaneFilter.Changed -= OnFilterChanged;
+            ShellChanges.FolderChanged -= OnFolderChanged;
         }
 
-        /// <summary>Release every subscription this pane and its sections hold.
+        /// <summary>Release every subscription this pane and its sections hold, for good.
         ///
         /// A pane is hosted in an HwndSource, and disposing that host destroys the window without WPF
         /// ever raising Unloaded on the root visual, so the Unloaded handler above never runs for a pane
-        /// torn down that way. The theme, the settings store and the static PathStatus, DrivesChanged and
-        /// MountStatusChanged events all outlive the pane, so a pane left subscribed to them is held in
-        /// memory for the life of the process and goes on rebuilding itself every time one of them
-        /// fires. Every host therefore calls this before disposing its host.</summary>
+        /// torn down that way. The services it listens to all outlive the pane, so a pane left subscribed
+        /// to them is held in memory for the life of the process and goes on redrawing itself. Every host
+        /// calls this before disposing its window. A redraw that is still queued finds the flag set and
+        /// does nothing, and nothing signs the pane up again.</summary>
         public void Detach()
         {
             if (_detached) return;
@@ -120,13 +114,10 @@ namespace QuickPane.UI
             DetachSections();
         }
 
-        private bool _detached;
-
         /// <summary>Each section holds subscriptions of its own, and clearing the panel only raises
         /// Unloaded on a pane that was loaded, so they are told directly.</summary>
         private void DetachSections()
         {
-            if (SectionsPanel == null) return;
             foreach (var child in SectionsPanel.Children)
             {
                 var g = child as GroupSection; if (g != null) { g.Detach(); continue; }
@@ -134,38 +125,23 @@ namespace QuickPane.UI
                 var c = child as ComputerSection; if (c != null) { c.Detach(); continue; }
                 var ra = child as RecentAppsSection; if (ra != null) { ra.Detach(); continue; }
                 var ad = child as AppDefaultsSection; if (ad != null) { ad.Detach(); continue; }
+                var sh = child as SshSection; if (sh != null) { sh.Detach(); continue; }
             }
-        }
-
-        private void OnSshMountChanged(object sender, EventArgs e)
-        {
-            QueueBuild();
-        }
-
-        // Typing only changes which rows are shown, so the rows are re-filtered rather than rebuilt.
-        private void OnFilterChanged()
-        {
-            if (_detached) return;
-            Dispatcher.BeginInvoke(new Action(ApplyFilter),
-                System.Windows.Threading.DispatcherPriority.Background);
         }
 
         /// <summary>Put the caret in the search box, for the keyboard shortcut.</summary>
         public bool FocusSearch()
         {
-            if (SectionsPanel == null) return false;
-            foreach (var child in SectionsPanel.Children)
-            {
-                var box = child as SearchSection;
-                if (box != null) { box.FocusBox(); return true; }
-            }
-            return false;
+            var box = SectionsPanel.Children.OfType<SearchSection>().FirstOrDefault();
+            if (box == null) return false;
+            box.FocusBox();
+            return true;
         }
 
         /// <summary>
         /// Give the pane's own window the keyboard, so a text box inside it receives what is typed.
         ///
-        /// A pane lives inside another application's window and is created without activation, which is
+        /// A pane is a child of another application's window and is created without activation, which is
         /// what stops it stealing focus from Explorer every time it appears. The cost is that clicking
         /// into it moves nothing: the host window's thread still owns the input queue that decides where
         /// keystrokes land, so focus has to be taken by borrowing that queue for the length of the call.
@@ -190,134 +166,69 @@ namespace QuickPane.UI
             catch (Exception ex) { Log.Error("move the keyboard into the pane", ex); return false; }
         }
 
-        private void OnDataChanged()
+        // ---- building --------------------------------------------------------
+
+        // Every color in the pane is read while it is built.
+        private void OnThemeChanged()
         {
-            QueueBuild();
+            _sectionsShow = null;
+            QueueUpdate();
         }
 
-        private void OnSettingsChanged(object sender, EventArgs e)
-        {
-            QueueBuild();
-        }
+        private void OnSettingsChanged(object sender, EventArgs e) { QueueUpdate(); }
 
-        private void QueueBuild()
+        private void QueueUpdate()
         {
-            if (_rebuildQueued) return;
-            _rebuildQueued = true;
+            if (_updateQueued || _detached) return;
+            _updateQueued = true;
             Dispatcher.BeginInvoke(new Action(() =>
             {
-                _rebuildQueued = false;
-                BuildSections();
-            }), System.Windows.Threading.DispatcherPriority.Background);
+                _updateQueued = false;
+                UpdateFromSettings();
+            }), DispatcherPriority.Normal);
+        }
+
+        // A save that changes nothing the sections draw, such as a new pane width, leaves them as they are.
+        private void UpdateFromSettings()
+        {
+            if (_detached || App.Settings == null) return;
+            RefreshProfileTabs();
+            WireTabHover();
+            ApplyProfileTabsState();
+
+            var shows = SectionsShow();
+            if (shows == _sectionsShow) return;
+            _sectionsShow = shows;
+            BuildSections();
+        }
+
+        private static string SectionsShow()
+        {
+            var s = App.Settings.Current;
+            return s.RecentAppsSource + "|" +
+                string.Join("|", s.Sections.Where(x => x.Visible).OrderBy(x => x.Order).Select(x => x.Type + ">" + x.Title)) + "|" +
+                string.Join("|", s.SshProfiles.Select(p => p.Name + ">" + p.DriveLetter));
         }
 
         private void BuildSections()
         {
-            if (App.Settings == null) return;
+            DetachSections();
             SectionsPanel.Children.Clear();
-
-            var ordered = App.Settings.Current.Sections
-                .Where(s => s.Visible)
-                .OrderBy(s => s.Order)
-                .ToList();
-
-            bool first = true;
-            foreach (var s in ordered)
+            foreach (var setting in App.Settings.Current.Sections.Where(x => x.Visible).OrderBy(x => x.Order).ToList())
             {
-                FrameworkElement section = BuildSection(s.Type);
+                FrameworkElement section = BuildSection(setting.Type);
                 if (section == null) continue; // e.g. Linux when WSL is not installed
-
-                if (!first) SectionsPanel.Children.Add(UiHelpers.MakeSeparator());
-                first = false;
+                if (SectionsPanel.Children.Count > 0) SectionsPanel.Children.Add(UiHelpers.MakeSeparator());
                 SectionsPanel.Children.Add(section);
             }
-
-            RefreshProfileTabs();
-            WireTabHover();
-            ApplyProfileTabsState();
-            ApplyFilter();
-        }
-
-        /// <summary>Hide the rows that do not match what was typed in the search box.
-        ///
-        /// The filter runs over the rows the sections have already built rather than being threaded
-        /// through each section's construction, so a section never has to know a filter exists and the
-        /// behavior cannot drift between them. A section whose rows all disappear is hidden with them,
-        /// so the pane does not fill with empty headers while typing.</summary>
-        private void ApplyFilter()
-        {
-            if (SectionsPanel == null) return;
-            foreach (var child in SectionsPanel.Children)
-            {
-                var fe = child as FrameworkElement;
-                if (fe == null || fe is SearchSection) continue;
-                int shown = FilterWithin(fe);
-                // With no filter every section stands; with one, only those with a surviving row.
-                fe.Visibility = (!PaneFilter.Active || shown > 0) ? Visibility.Visible : Visibility.Collapsed;
-            }
-        }
-
-
-
-        /// <summary>
-        /// Apply the filter to every folder row beneath an element, returning how many stayed.
-        ///
-        /// The pane has two kinds of row and the filter has to know both: a flat row, and a tree row
-        /// that can hold more rows under it. A tree row survives when its own label matches or when
-        /// anything already expanded beneath it does, so filtering never hides the way to a match.
-        /// </summary>
-        private static int FilterWithin(DependencyObject root)
-        {
-            int shown = 0;
-            int count = VisualTreeHelper.GetChildrenCount(root);
-            for (int i = 0; i < count; i++)
-            {
-                var child = VisualTreeHelper.GetChild(root, i);
-
-                var item = child as FolderItem;
-                if (item != null)
-                {
-                    bool keepItem = PaneFilter.Matches(item.LabelText);
-                    item.Visibility = keepItem ? Visibility.Visible : Visibility.Collapsed;
-                    if (keepItem) shown++;
-                    continue;
-                }
-
-                var node = child as FolderTreeNode;
-                if (node != null)
-                {
-                    int beneath = node.ChildrenHost != null ? FilterWithin(node.ChildrenHost) : 0;
-                    bool keepNode = beneath > 0 || PaneFilter.Matches(node.LabelText);
-                    node.Visibility = keepNode ? Visibility.Visible : Visibility.Collapsed;
-                    if (keepNode) shown++;
-                    continue;
-                }
-
-                var fe = child as FrameworkElement;
-                var tag = fe == null ? null : fe.Tag as string;
-
-                if (tag == UiHelpers.SeparatorTag)
-                {
-                    fe.Visibility = PaneFilter.Active ? Visibility.Collapsed : Visibility.Visible;
-                    continue;
-                }
-
-                int inside = FilterWithin(child);
-
-                if (tag == UiHelpers.FilterBlockTag)
-                {
-                    fe.Visibility = (!PaneFilter.Active || inside > 0) ? Visibility.Visible : Visibility.Collapsed;
-                }
-
-                shown += inside;
-            }
-            return shown;
+            if (_filter.Active) ApplyFilter();
         }
 
         // ---- profile tabs ----------------------------------------------------
         private bool _tabsHover;
         private bool _hoverWired;
         private bool _paneCollapsed;
+        private int _profilesShown = -1, _profileShown = -1;
 
         private void WireTabHover()
         {
@@ -356,9 +267,22 @@ namespace QuickPane.UI
                         Foreground = active ? UiHelpers.AppBrush("TextPrimary") : UiHelpers.AppBrush("TextSecondary")
                     }
                 };
-                tab.MouseLeftButtonUp += (s, e) => { App.Settings.SwitchProfile(idx); };
+                UiHelpers.OnClick(tab, () => App.Settings.SwitchProfile(idx));
                 ProfileTabsBar.Children.Add(tab);
             }
+            RevealProfileTab(profiles.Count, st.ActiveProfileIndex);
+        }
+
+        // The strip scrolls to an added profile and to a chosen one. In between it stays where it was scrolled to.
+        private void RevealProfileTab(int count, int active)
+        {
+            bool first = _profilesShown < 0;
+            int show = first ? (ProfileTabsHost.StartAt(null) ? -1 : active)
+                : count > _profilesShown ? count - 1
+                : active != _profileShown ? active : -1;
+            _profilesShown = count;
+            _profileShown = active;
+            if (show >= 0 && show < count) ProfileTabsHost.Reveal((FrameworkElement)ProfileTabsBar.Children[show]);
         }
 
         private void ApplyProfileTabsState()
@@ -382,7 +306,7 @@ namespace QuickPane.UI
                 case "recents":
                     var r = new RecentsSection(); r.Build(_navigate); return r;
                 case "search":
-                    var sb = new SearchSection(); sb.Build(_navigate); return sb;
+                    return new SearchSection(_filter);
                 case "appdefaults":
                     // Only inside a file dialog: an Explorer window is not an app asking for a folder.
                     if (string.IsNullOrEmpty(HostApp)) return null;
@@ -393,18 +317,16 @@ namespace QuickPane.UI
                     var c = new ComputerSection(); c.Build(_navigate); return c;
                 case "network":
                     // shell: form rather than the raw CLSID. Navigate2 rejects "::{GUID}" outright with
-                    // "value does not fall within the expected range", so clicking Network did nothing.
-                    var n = new ShellRootSection("network", "Network", "shell:NetworkPlacesFolder", false);
+                    // "value does not fall within the expected range".
+                    var n = new ShellRootSection("network", "Network", "shell:NetworkPlacesFolder");
                     n.Build(_navigate); return n;
                 case "linux":
                     if (!ShellRootSection.WslPresent()) return null;
-                    var lx = new ShellRootSection("linux", "Linux", "\\\\wsl$", true);
+                    var lx = new ShellRootSection("linux", "Linux", "\\\\wsl$");
                     lx.Build(_navigate); return lx;
                 case "ssh":
-                    var profiles = App.Settings.Current.SshProfiles;
-                    if (profiles == null || profiles.Count == 0) return null;
-                    var ssh = new SshSection();
-                    ssh.Build(_navigate); return ssh;
+                    if (App.Settings.Current.SshProfiles.Count == 0) return null;
+                    var ssh = new SshSection(); ssh.Build(_navigate); return ssh;
                 default:
                     return null;
             }
@@ -417,104 +339,6 @@ namespace QuickPane.UI
         private void OnGearClick(object sender, RoutedEventArgs e)
         {
             App.ShowSettings();
-        }
-
-        // Slow the wheel to roughly match Explorer's nav pane, which scrolled about half as fast.
-        // If the cursor is over a tab row, scroll that horizontally instead of the whole pane, because
-        // this handler tunnels first and would otherwise eat the wheel before the tab row sees it.
-        // ---- wheel routing --------------------------------------------
-        //
-        // Every wheel event in the pane arrives here, whichever device produced it, so there is one
-        // place that decides what moves and one rule per direction:
-        //
-        //   vertical wheel              -> the pane scrolls up and down, always
-        //   Shift + vertical wheel      -> the tab strip under the cursor moves sideways
-        //   horizontal wheel            -> the tab strip under the cursor moves sideways
-        //
-        // A tab strip is reached by sideways input only. Mapping a plain vertical wheel onto sideways
-        // movement means inventing a direction the system has no convention for, and whichever way it
-        // is chosen it reads as backwards to half the people using it.
-
-        private const double WheelStep = 48;   // pixels per notch, matching Explorer's nav pane
-
-        private void OnWheel(object sender, System.Windows.Input.MouseWheelEventArgs e)
-        {
-            if (e.Delta == 0) return;
-
-            bool shift = (System.Windows.Input.Keyboard.Modifiers & System.Windows.Input.ModifierKeys.Shift) != 0;
-            if (shift)
-            {
-                // Shift + wheel away from you goes left, the same as every browser and file manager.
-                if (ScrollStripBy(StripUnderCursor(), -StepOf(e.Delta))) e.Handled = true;
-                return;
-            }
-
-            e.Handled = true;
-            Scroller.ScrollToVerticalOffset(Scroller.VerticalOffset - StepOf(e.Delta));
-        }
-
-        // Horizontal wheel: a trackpad's two-finger sideways swipe and a tilt wheel both arrive as
-        // WM_MOUSEHWHEEL, which WPF does not route at all, so the pane's own window has to read it.
-        private const int WM_MOUSEHWHEEL = 0x020E;
-
-        private HwndSource _hwheelSrc;
-
-        private void HookHWheel()
-        {
-            var src = PresentationSource.FromVisual(this) as HwndSource;
-            if (src == null || ReferenceEquals(src, _hwheelSrc)) return;
-            if (_hwheelSrc != null) { try { _hwheelSrc.RemoveHook(HWheelProc); } catch { } }
-            _hwheelSrc = src;
-            src.AddHook(HWheelProc);
-        }
-
-        private void UnhookHWheel()
-        {
-            if (_hwheelSrc == null) return;
-            try { _hwheelSrc.RemoveHook(HWheelProc); } catch { }
-            _hwheelSrc = null;
-        }
-
-        private IntPtr HWheelProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
-        {
-            if (msg != WM_MOUSEHWHEEL) return IntPtr.Zero;
-            // Positive means the wheel went right, and Windows has already applied whatever scrolling
-            // direction the person set, so following the sign as given is what makes a swipe land the
-            // way their system says it should.
-            int delta = (short)((wParam.ToInt64() >> 16) & 0xFFFF);
-            if (ScrollStripBy(StripUnderCursor(), StepOf(delta))) handled = true;
-            return IntPtr.Zero;
-        }
-
-        private static double StepOf(int wheelDelta) { return (wheelDelta / 120.0) * WheelStep; }
-
-        /// <summary>The tab strip the pointer is inside, or null when it is over anything else.</summary>
-        private static ScrollViewer StripUnderCursor()
-        {
-            var d = System.Windows.Input.Mouse.DirectlyOver as DependencyObject;
-            while (d != null)
-            {
-                var sv = d as ScrollViewer;
-                if (sv != null && (sv.Tag as string) == "tabscroll") return sv;
-                DependencyObject parent = null;
-                try { parent = VisualTreeHelper.GetParent(d); } catch { }
-                if (parent == null && d is FrameworkElement fe) parent = fe.Parent;
-                d = parent;
-            }
-            return null;
-        }
-
-        /// <summary>Move a strip by a pixel amount. False when it has nowhere left to go that way, so
-        /// the event carries on to whatever would have handled it otherwise.</summary>
-        private static bool ScrollStripBy(ScrollViewer sv, double pixels)
-        {
-            if (sv == null || sv.ScrollableWidth <= 0) return false;
-            double target = sv.HorizontalOffset + pixels;
-            if (target < 0) target = 0;
-            if (target > sv.ScrollableWidth) target = sv.ScrollableWidth;
-            if (Math.Abs(target - sv.HorizontalOffset) < 0.5) return false;
-            sv.ScrollToHorizontalOffset(target);
-            return true;
         }
 
         // ---- support + resize ----
@@ -544,9 +368,8 @@ namespace QuickPane.UI
             if (Scroller != null) Scroller.Visibility = v;
             if (SupportButton != null) SupportButton.Visibility = v;
             if (GearButton != null) GearButton.Visibility = v;
-            if (TitleToggleGlyph != null) TitleToggleGlyph.Text = collapsed ? "" : ""; // expand / collapse
             if (TitleToggleGlyph != null) TitleToggleGlyph.Text = collapsed ? "" : ""; // ChevronRight / ChevronLeft
-            if (TitleToggleButton != null) TitleToggleButton.ToolTip = collapsed ? "Expand" : "Collapse";
+            if (TitleToggleButton != null) UiHelpers.NameButton(TitleToggleButton, collapsed ? "Expand" : "Collapse");
         }
 
         internal static void OpenSupportLink()
@@ -567,8 +390,15 @@ namespace QuickPane.UI
         public void SetResizeFromLeft(bool fromLeft)
         {
             _resizeFromLeft = fromLeft;
-            if (ResizeThumb != null)
-                ResizeThumb.HorizontalAlignment = fromLeft ? HorizontalAlignment.Left : HorizontalAlignment.Right;
+            ResizeThumb.HorizontalAlignment = fromLeft ? HorizontalAlignment.Left : HorizontalAlignment.Right;
+        }
+
+        /// <summary>Keep the last part of the right edge free of rows, and let the grip span it. A maximized window
+        /// next to the desktop dock lies over that part with its invisible frame.</summary>
+        public void ClearRightEdge(double width)
+        {
+            Body.Margin = new Thickness(0, 0, width, 0);
+            ResizeThumb.Width += width;
         }
 
         private void OnResizeStarted(object sender, DragStartedEventArgs e)

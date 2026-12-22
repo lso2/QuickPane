@@ -5,14 +5,13 @@
 // Doc: docs/notes/QuickPane/UI/GroupSection.Drop.cs.md
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Media;
-using WinForms = System.Windows.Forms;
-using QuickPane.Interop;
 using QuickPane.Models;
 using QuickPane.Services;
 
@@ -20,20 +19,40 @@ namespace QuickPane.UI
 {
     public partial class GroupSection
     {
+        // A drag inside the pane carries the pin, tab or group itself.
         private const string PinFormat = "QuickPanePin";
         private const string GroupFormat = "QuickPaneGroup";
         private const string TabFormat = "QuickPaneTab";
+        private sealed class PinRef { public PinnedFolder Pin; }
+        private sealed class GroupRef { public PinnedGroup Group; }
+        private sealed class TabRef { public PinnedTab Tab; }
 
-        private Point _dragStart;
-        private bool _maybeDrag;
-        // Every pin, group header and tab shares these fields, so the press has to be tied to the element
-        // it landed on; otherwise the drag is claimed by whichever one the pointer has reached by the time
-        // it passes the threshold, and the row that moves is not the row that was grabbed.
-        private object _pressedSource;
-        private readonly Dictionary<FrameworkElement, DropLineAdorner> _adorners = new Dictionary<FrameworkElement, DropLineAdorner>();
-        private DragGhostAdorner _ghost;
-        private AdornerLayer _ghostLayer;
-        private Vector _grab;
+        private static PinnedFolder PinIn(DragEventArgs e)
+        {
+            var r = e.Data.GetData(PinFormat) as PinRef;
+            return r == null ? null : r.Pin;
+        }
+
+        private static PinnedGroup GroupIn(DragEventArgs e)
+        {
+            var r = e.Data.GetData(GroupFormat) as GroupRef;
+            return r == null ? null : r.Group;
+        }
+
+        private static PinnedTab TabIn(DragEventArgs e)
+        {
+            var r = e.Data.GetData(TabFormat) as TabRef;
+            return r == null ? null : r.Tab;
+        }
+
+        // Files are pinned as shortcuts, and the app they came from is told that nothing was moved.
+        private static string[] FilesIn(DragEventArgs e)
+        {
+            e.Effects = DragDropEffects.Link;
+            return e.Data.GetData(DataFormats.FileDrop) as string[] ?? new string[0];
+        }
+
+        // ---- empty space below the groups ----
 
         private void OnRootDragOver(object sender, DragEventArgs e)
         {
@@ -47,65 +66,34 @@ namespace QuickPane.UI
 
         private void OnRootDrop(object sender, DragEventArgs e)
         {
+            e.Handled = true;
             if (e.Data.GetDataPresent(TabFormat))
             {
-                e.Handled = true;
-                var tr = e.Data.GetData(TabFormat) as TabRef;
-                if (tr == null) return;
-                var src = FindTab(tr.TabFolder);
-                if (src.Item2 != null) App.Groups.MoveTabToNewGroup(src.Item1, src.Item2);
-                return;
+                var tab = TabIn(e);
+                if (tab != null) App.Groups.MoveTabToNewGroup(tab);
             }
-            if (e.Data.GetDataPresent(DataFormats.FileDrop))
+            else if (e.Data.GetDataPresent(DataFormats.FileDrop))
             {
-                e.Handled = true;
                 FolderTreeNode.ClearDropHighlight();
-                PinToLastGroup(e.Data.GetData(DataFormats.FileDrop) as string[]);
+                PinToLastGroup(FilesIn(e));
             }
         }
 
-        // Pin dropped paths to the last group's active tab; with no groups yet, create one.
-        private static void PinToLastGroup(string[] paths)
+        // Pin dropped paths to the tab on screen in the last group. With no groups yet, make one.
+        private void PinToLastGroup(string[] paths)
         {
-            if (paths == null || paths.Length == 0 || App.Groups == null) return;
-            WorkQueue.Post(() =>
-            {
-                try
-                {
-                    var groups = App.Groups.Groups;
-                    var last = groups.Count > 0 ? groups[groups.Count - 1] : App.Groups.CreateGroup("Pinned");
-                    if (last == null) return;
-                    App.Groups.AddPins(last.Active, paths.Where(PathIsReal).ToList());
-                }
-                catch (Exception ex) { Log.Error("pin to last group", ex); }
-            });
+            var last = App.Groups.Groups.LastOrDefault();
+            if (last == null) App.Groups.CreateGroup("Pinned", paths);
+            else App.Groups.AddPins(last.Active, paths, null);
         }
 
-        // Pin dropped paths (files or folders) to one tab. The worker runs the path checks and the .lnk writes.
-        private static void PinPathsToTab(PinnedTab tab, string[] paths)
-        {
-            if (tab == null || paths == null || paths.Length == 0 || App.Groups == null) return;
-            WorkQueue.Post(() =>
-            {
-                try { App.Groups.AddPins(tab, paths.Where(PathIsReal).ToList()); }
-                catch (Exception ex) { Log.Info("pin paths to tab '" + tab.Name + "' failed: " + ex.Message); }
-            });
-        }
-
-        private static bool PathIsReal(string path)
-        {
-            try { return !string.IsNullOrEmpty(path) && (System.IO.Directory.Exists(path) || System.IO.File.Exists(path)); }
-            catch { return false; }
-        }
-
-        // Tab button to the tab it shows, rebuilt with the rows.
-        private readonly Dictionary<FrameworkElement, PinnedTab> _tabOfButton = new Dictionary<FrameworkElement, PinnedTab>();
+        // ---- the tab strip ----
 
         private FrameworkElement _tabPlaceholder;
-        private System.Windows.Controls.Panel _tabPlaceholderBar;
+        private Panel _tabPlaceholderBar;
         private int _tabPlaceholderIndex = -1;
 
-        private void OnTabBarDragOver(StackPanel bar, PinnedGroup group, DragEventArgs e)
+        private void OnTabBarDragOver(StackPanel bar, GroupBlock block, DragEventArgs e)
         {
             e.Handled = true;
             if (e.Data.GetDataPresent(TabFormat))
@@ -114,9 +102,8 @@ namespace QuickPane.UI
                 // Only move the placeholder when the target index actually changes, so it does not jitter.
                 if (index != _tabPlaceholderIndex || !ReferenceEquals(_tabPlaceholderBar, bar))
                 {
-                    var tr = e.Data.GetData(TabFormat) as TabRef;
-                    var src = tr != null ? FindTab(tr.TabFolder) : Tuple.Create<PinnedGroup, PinnedTab>(null, null);
-                    ShowTabPlaceholder(bar, index, src.Item2 != null ? src.Item2.Name : "Tab");
+                    var tab = TabIn(e);
+                    ShowTabPlaceholder(bar, index, tab != null ? tab.Name : "Tab");
                 }
                 e.Effects = DragDropEffects.Move;
                 return;
@@ -127,8 +114,7 @@ namespace QuickPane.UI
             if (pin || files)
             {
                 // The lit tab receives the drop. Over the strip's empty end nothing is lit and the active tab receives it.
-                Border over;
-                TabAt(bar, e, out over);
+                var over = TabAt(bar, e);
                 if (over != null) FolderTreeNode.HighlightDropRow(over);
                 else FolderTreeNode.ClearDropHighlight();
                 e.Effects = pin ? DragDropEffects.Move : DragDropEffects.Link; // a file dropped here is pinned as a shortcut
@@ -138,7 +124,7 @@ namespace QuickPane.UI
             e.Effects = e.Data.GetDataPresent(GroupFormat) ? DragDropEffects.Move : DragDropEffects.None;
         }
 
-        private void OnTabBarDragLeave(FrameworkElement strip, DragEventArgs e)
+        private void OnTabBarDragLeave(TabStrip strip, DragEventArgs e)
         {
             RemoveTabPlaceholder();
             // WPF also raises DragLeave when the pointer crosses from one tab button to the next inside the strip.
@@ -146,73 +132,44 @@ namespace QuickPane.UI
             if (p.X < 0 || p.Y < 0 || p.X >= strip.ActualWidth || p.Y >= strip.ActualHeight) FolderTreeNode.ClearDropHighlight();
         }
 
-        /// <summary>The tab whose button is under the pointer, or null over the strip's empty end.</summary>
-        private PinnedTab TabAt(System.Windows.Controls.Panel bar, DragEventArgs e, out Border button)
-        {
-            button = null;
-            double x = e.GetPosition(bar).X;
-            foreach (var child in bar.Children)
-            {
-                var b = child as Border;
-                PinnedTab tab;
-                if (b == null || !_tabOfButton.TryGetValue(b, out tab)) continue;
-                double left = b.TranslatePoint(new Point(0, 0), bar).X;
-                if (x >= left && x < left + b.ActualWidth) { button = b; return tab; }
-            }
-            return null;
-        }
-
-        /// <summary>Moves a dropped pin to the end of the tab, or pins dropped files to it.</summary>
-        private void DropOnTab(PinnedTab tab, DragEventArgs e)
-        {
-            if (e.Data.GetDataPresent(DataFormats.FileDrop))
-            {
-                PinPathsToTab(tab, e.Data.GetData(DataFormats.FileDrop) as string[]);
-                return;
-            }
-            var pr = e.Data.GetData(PinFormat) as PinRef;
-            if (pr == null) return;
-            var hit = FindPin(pr.LinkPath);
-            if (hit.Item2 == null || ReferenceEquals(hit.Item1, tab)) return; // dropped on the tab it is already in
-            App.Groups.MovePinToTab(hit.Item2, tab);
-        }
-
-        private void OnTabBarDrop(StackPanel bar, PinnedGroup group, DragEventArgs e)
+        private void OnTabBarDrop(StackPanel bar, GroupBlock block, DragEventArgs e)
         {
             e.Handled = true;
             RemoveTabPlaceholder();
             FolderTreeNode.ClearDropHighlight();
             if (e.Data.GetDataPresent(TabFormat))
             {
-                var tr = e.Data.GetData(TabFormat) as TabRef;
-                if (tr != null) DropTabAtIndex(group, ComputeTabIndex(bar, e), tr);
+                var tab = TabIn(e);
+                int index = ComputeTabIndex(bar, e);
+                var tabs = block.Group.Tabs;
+                if (tab != null) App.Groups.PlaceTab(tab, block.Group, index < tabs.Count ? tabs[index] : null);
                 return;
             }
-            Border over;
-            var target = TabAt(bar, e, out over);
-            if (target != null && (e.Data.GetDataPresent(PinFormat) || e.Data.GetDataPresent(DataFormats.FileDrop)))
-            {
-                try { DropOnTab(target, e); }
-                catch (Exception ex) { Log.Info("drop on tab '" + target.Name + "' failed: " + ex.Message); }
-                return;
-            }
-            OnGroupDrop(group, e);
+            var over = TabAt(bar, e);
+            var pin = PinIn(e);
+            if (over != null && pin != null && Path.GetDirectoryName(pin.LinkPath) == over.Tab.FolderPath)
+                return; // dropped on the tab it is already in
+            DropOn(block, over == null ? block.Tab : over.Tab, e);
         }
 
-        private int ComputeTabIndex(System.Windows.Controls.Panel bar, DragEventArgs e)
+        /// <summary>The tab button under the pointer, or null over the strip's empty end.</summary>
+        private static GroupTab TabAt(Panel bar, DragEventArgs e)
         {
             double x = e.GetPosition(bar).X;
-            int idx = 0;
-            foreach (var child in bar.Children)
+            foreach (var button in bar.Children.OfType<GroupTab>())
             {
-                var fe = child as FrameworkElement;
-                if (fe == null) continue;
-                var t = fe.Tag as string;
-                if (t != "tab") continue; // skip the placeholder
-                double left = fe.TranslatePoint(new Point(0, 0), bar).X;
-                if (x > left + fe.ActualWidth / 2) idx++; else break;
+                double left = button.TranslatePoint(new Point(0, 0), bar).X;
+                if (x >= left && x < left + button.ActualWidth) return button;
             }
-            return idx;
+            return null;
+        }
+
+        // The number of tab buttons whose middle is left of the pointer. The placeholder is not one of them.
+        private static int ComputeTabIndex(Panel bar, DragEventArgs e)
+        {
+            double x = e.GetPosition(bar).X;
+            return bar.Children.OfType<GroupTab>()
+                .TakeWhile(b => x > b.TranslatePoint(new Point(0, 0), bar).X + b.ActualWidth / 2).Count();
         }
 
         private void ShowTabPlaceholder(StackPanel bar, int index, string name)
@@ -220,7 +177,6 @@ namespace QuickPane.UI
             RemoveTabPlaceholder();
             var ph = new Border
             {
-                Tag = "ph",
                 Background = UiHelpers.AppBrush("ItemHoverBackground"),
                 CornerRadius = new CornerRadius(3),
                 Padding = new Thickness(6, 0, 6, 0),
@@ -234,8 +190,7 @@ namespace QuickPane.UI
                     VerticalAlignment = VerticalAlignment.Center
                 }
             };
-            int insertAt = Math.Min(index, bar.Children.Count);
-            bar.Children.Insert(insertAt, ph);
+            bar.Children.Insert(Math.Min(index, bar.Children.Count), ph);
             _tabPlaceholder = ph;
             _tabPlaceholderBar = bar;
             _tabPlaceholderIndex = index;
@@ -243,141 +198,147 @@ namespace QuickPane.UI
 
         private void RemoveTabPlaceholder()
         {
-            if (_tabPlaceholder != null && _tabPlaceholderBar != null && _tabPlaceholderBar.Children.Contains(_tabPlaceholder))
-                _tabPlaceholderBar.Children.Remove(_tabPlaceholder);
+            if (_tabPlaceholderBar != null) _tabPlaceholderBar.Children.Remove(_tabPlaceholder);
             _tabPlaceholder = null;
             _tabPlaceholderBar = null;
             _tabPlaceholderIndex = -1;
         }
 
-        private void DropTabAtIndex(PinnedGroup destGroup, int index, TabRef tr)
-        {
-            var src = FindTab(tr.TabFolder);
-            if (src.Item2 == null) return;
-            if (ReferenceEquals(src.Item1, destGroup))
-            {
-                var ordered = destGroup.Tabs.Where(t => !ReferenceEquals(t, src.Item2)).ToList();
-                if (index < 0) index = 0;
-                if (index > ordered.Count) index = ordered.Count;
-                ordered.Insert(index, src.Item2);
-                App.Groups.ReorderTabs(destGroup, ordered);
-            }
-            else
-            {
-                App.Groups.MoveTabToGroup(src.Item2, destGroup);
-            }
-        }
+        // ---- a group's header, or its tab row ----
 
-        // ---- group drag (header / row) ----
-        private void WireGroupDrag(FrameworkElement source, PinnedGroup group)
-        {
-            source.PreviewMouseLeftButtonDown += (s, e) =>
-            {
-                if (e.ClickCount == 2) return;
-                BeginMaybeDrag(source, e);
-            };
-            source.PreviewMouseLeftButtonUp += (s, e) => EndMaybeDrag();
-            source.MouseMove += (s, e) =>
-            {
-                if (!DragStarted(source, e)) return;
-                try
-                {
-                    var data = new DataObject();
-                    data.SetData(GroupFormat, new GroupRef { FolderPath = group.FolderPath });
-                    StartGhost(source, e);
-                    DragDrop.DoDragDrop(source, data, DragDropEffects.Move);
-                }
-                catch (Exception ex) { Log.Error("group drag", ex); }
-                finally { EndGhost(); }
-            };
-        }
-
-        private void EnableGroupDrop(FrameworkElement target, PinnedGroup group)
+        private void EnableGroupDrop(FrameworkElement target, GroupBlock block)
         {
             target.AllowDrop = true;
             target.DragOver += (s, e) =>
             {
+                e.Handled = true;
                 UpdateGhost(e);
                 if (e.Data.GetDataPresent(GroupFormat))
                 {
                     // Top third inserts before, bottom third inserts after (with a line), the middle
                     // merges the dragged group in as tabs.
-                    double y = e.GetPosition(target).Y, h = Math.Max(1, target.ActualHeight);
-                    if (y < h * 0.33) Adorner(target).Update(1);
-                    else if (y > h * 0.66) Adorner(target).Update(h - 1);
+                    int third = ThirdUnder(target, e);
+                    if (third == 0) Adorner(target).Update(1);
+                    else if (third == 2) Adorner(target).Update(target.ActualHeight - 1);
                     else HideAdorner(target);
                     e.Effects = DragDropEffects.Move;
+                    return;
                 }
-                else
-                {
-                    HideAdorner(target);
-                    if (e.Data.GetDataPresent(TabFormat) || e.Data.GetDataPresent(PinFormat)) e.Effects = DragDropEffects.Move;
-                    else if (e.Data.GetDataPresent(DataFormats.FileDrop)) e.Effects = DragDropEffects.Link; // dropping here pins (creates a shortcut)
-                    else e.Effects = DragDropEffects.None;
-                }
-                e.Handled = true;
+                HideAdorner(target);
+                if (e.Data.GetDataPresent(TabFormat) || e.Data.GetDataPresent(PinFormat)) e.Effects = DragDropEffects.Move;
+                else if (e.Data.GetDataPresent(DataFormats.FileDrop)) e.Effects = DragDropEffects.Link; // dropping here pins (creates a shortcut)
+                else e.Effects = DragDropEffects.None;
             };
             target.DragLeave += (s, e) => HideAdorner(target);
             target.Drop += (s, e) =>
             {
                 e.Handled = true;
                 HideAdorner(target);
-                if (e.Data.GetDataPresent(GroupFormat))
-                {
-                    var gr = e.Data.GetData(GroupFormat) as GroupRef;
-                    var src = App.Groups.Groups.FirstOrDefault(g => gr != null && string.Equals(g.FolderPath, gr.FolderPath, StringComparison.OrdinalIgnoreCase));
-                    if (src == null || ReferenceEquals(src, group)) return;
-                    double y = e.GetPosition(target).Y, h = Math.Max(1, target.ActualHeight);
-                    if (y >= h * 0.33 && y <= h * 0.66) App.Groups.MergeGroups(src, group);
-                    else ReorderGroupRelative(src, group, y > h * 0.66);
-                    return;
-                }
-                OnGroupDrop(group, e);
+                int third = ThirdUnder(target, e);
+                var group = GroupIn(e);
+                if (group != null && third != 1) PlaceGroup(group, block, third == 2);
+                else DropOn(block, block.Tab, e);
             };
         }
 
-        private void ReorderGroupRelative(PinnedGroup dragged, PinnedGroup target, bool after)
+        private static int ThirdUnder(FrameworkElement target, DragEventArgs e)
         {
-            var ordered = App.Groups.Groups.ToList();
-            ordered.Remove(dragged);
-            int idx = ordered.FindIndex(g => ReferenceEquals(g, target));
-            if (idx < 0) return;
-            ordered.Insert(after ? idx + 1 : idx, dragged);
-            App.Groups.ReorderGroups(ordered);
+            double y = e.GetPosition(target).Y / Math.Max(1, target.ActualHeight);
+            return y < 0.33 ? 0 : y > 0.66 ? 2 : 1;
         }
 
-        private void OnGroupDrop(PinnedGroup group, DragEventArgs e)
+        private static void PlaceGroup(PinnedGroup group, GroupBlock block, bool after)
         {
-            try
+            if (group.FolderPath != block.Group.FolderPath) App.Groups.PlaceGroup(group, block.Group, after);
+        }
+
+        /// <summary>A drop on a group as a whole, or on one of its tabs. A group is merged in, a tab joins the
+        /// group, and pins and files go to the end of the tab.</summary>
+        private static void DropOn(GroupBlock block, PinnedTab tab, DragEventArgs e)
+        {
+            var group = GroupIn(e);
+            if (group != null)
             {
+                if (group.FolderPath != block.Group.FolderPath) App.Groups.MergeGroups(group, block.Group);
+                return;
+            }
+            var moved = TabIn(e);
+            if (moved != null)
+            {
+                if (block.Group.Tabs.All(t => t.FolderPath != moved.FolderPath)) App.Groups.PlaceTab(moved, block.Group, null);
+                return;
+            }
+            var pin = PinIn(e);
+            if (pin != null) App.Groups.PlacePin(pin, tab, null);
+            else if (e.Data.GetDataPresent(DataFormats.FileDrop)) App.Groups.AddPins(tab, FilesIn(e), null);
+        }
+
+        // ---- between the pins of a group ----
+
+        private void EnableItemsDrop(GroupBlock block)
+        {
+            var items = block.Items;
+            items.AllowDrop = true;
+            items.DragOver += (s, e) =>
+            {
+                e.Handled = true;
+                UpdateGhost(e);
                 if (e.Data.GetDataPresent(GroupFormat))
                 {
-                    var gr = e.Data.GetData(GroupFormat) as GroupRef;
-                    var src = App.Groups.Groups.FirstOrDefault(g => string.Equals(g.FolderPath, gr.FolderPath, StringComparison.OrdinalIgnoreCase));
-                    if (src != null && !ReferenceEquals(src, group)) App.Groups.MergeGroups(src, group);
+                    // Dropping a group over the body of another group reorders it just after.
+                    Adorner(items).Update(Math.Max(0, items.ActualHeight - 1));
+                    e.Effects = DragDropEffects.Move;
                     return;
                 }
-                if (e.Data.GetDataPresent(TabFormat))
-                {
-                    var tr = e.Data.GetData(TabFormat) as TabRef;
-                    var src = FindTab(tr.TabFolder);
-                    if (src.Item2 != null && !ReferenceEquals(src.Item1, group)) App.Groups.MoveTabToGroup(src.Item2, group);
-                    return;
-                }
-                if (e.Data.GetDataPresent(DataFormats.FileDrop))
-                {
-                    // Dropping on a group header or the tab row outside a tab button pins to the active tab.
-                    PinPathsToTab(group.Active, e.Data.GetData(DataFormats.FileDrop) as string[]);
-                    return;
-                }
-                if (e.Data.GetDataPresent(PinFormat))
-                {
-                    var pr = e.Data.GetData(PinFormat) as PinRef;
-                    if (pr != null) MovePinToTabEnd(pr.LinkPath, group.Active);
-                }
-            }
-            catch (Exception ex) { Log.Error("group drop", ex); }
+                if (e.Data.GetDataPresent(TabFormat)) { e.Effects = DragDropEffects.None; return; }
+                double lineY;
+                PinUnder(block, e, out lineY);
+                Adorner(items).Update(lineY);
+                // Reordering a pin is a move; a FileDrop between rows pins there (creates a shortcut).
+                e.Effects = e.Data.GetDataPresent(PinFormat) ? DragDropEffects.Move : DragDropEffects.Link;
+            };
+            items.DragLeave += (s, e) => HideAdorner(items);
+            items.Drop += (s, e) =>
+            {
+                e.Handled = true;
+                HideAdorner(items);
+                FolderTreeNode.ClearDropHighlight();
+                var group = GroupIn(e);
+                if (group != null) { PlaceGroup(group, block, true); return; }
+                double lineY;
+                var before = PinUnder(block, e, out lineY);
+                var pin = PinIn(e);
+                if (pin != null) App.Groups.PlacePin(pin, block.Tab, before);
+                else if (e.Data.GetDataPresent(DataFormats.FileDrop)) App.Groups.AddPins(block.Tab, FilesIn(e), before);
+            };
         }
+
+        /// <summary>The pin that a drop at the pointer goes in front of, or null for the end of the list, and
+        /// where the line between the rows belongs.</summary>
+        private static PinnedFolder PinUnder(GroupBlock block, DragEventArgs e, out double lineY)
+        {
+            var items = block.Items;
+            double y = e.GetPosition(items).Y;
+            foreach (var row in items.Children.OfType<FolderTreeNode>())
+            {
+                if (!row.IsVisible) continue; // hidden by the search box
+                double top = row.TranslatePoint(new Point(0, 0), items).Y;
+                if (y >= top + row.Row.ActualHeight / 2) continue;
+                lineY = top;
+                return block.Pins[row];
+            }
+            lineY = Math.Max(0, items.ActualHeight - 1);
+            return null;
+        }
+
+        // ---- starting a drag ----
+
+        // Every pin, group header and tab shares these fields, so the press has to be tied to the element
+        // it landed on; otherwise the drag is claimed by whichever one the pointer has reached by the time
+        // it passes the threshold, and the row that moves is not the row that was grabbed.
+        private object _pressedSource;
+        private Point _dragStart;
+        private bool _maybeDrag;
 
         /// <summary>Remember the element a press landed on and start watching for a drag.</summary>
         private void BeginMaybeDrag(object source, MouseButtonEventArgs e)
@@ -401,156 +362,70 @@ namespace QuickPane.UI
 
         private void EndMaybeDrag() { _maybeDrag = false; _pressedSource = null; }
 
-        // ---- pins ----
-        private void WirePinDragSource(FrameworkElement source, PinnedFolder pin)
+        private void WirePinDragSource(GroupBlock block, FolderTreeNode node)
         {
+            var source = node.Row;
             source.PreviewMouseLeftButtonDown += (s, e) => BeginMaybeDrag(source, e);
             source.PreviewMouseLeftButtonUp += (s, e) => EndMaybeDrag();
             source.MouseMove += (s, e) =>
             {
-                if (!DragStarted(source, e)) return;
-                try
-                {
-                    var data = new DataObject();
-                    data.SetData(PinFormat, new PinRef { LinkPath = pin.LinkPath });
-                    StartGhost(source, e);
-                    DragDrop.DoDragDrop(source, data, DragDropEffects.Move);
-                }
-                catch (Exception ex) { Log.Error("pin drag", ex); }
-                finally { EndGhost(); }
+                if (DragStarted(source, e)) Drag(source, PinFormat, new PinRef { Pin = block.Pins[node] }, e);
             };
         }
 
-        private void EnableItemsDrop(StackPanel items, PinnedGroup group)
+        private void WireGroupDrag(FrameworkElement source, GroupBlock block)
         {
-            items.AllowDrop = true;
-            items.DragOver += (s, e) =>
+            source.PreviewMouseLeftButtonDown += (s, e) => { if (e.ClickCount != 2) BeginMaybeDrag(source, e); };
+            source.PreviewMouseLeftButtonUp += (s, e) => EndMaybeDrag();
+            source.MouseMove += (s, e) =>
             {
-                e.Handled = true;
-                UpdateGhost(e);
-                if (e.Data.GetDataPresent(GroupFormat))
-                {
-                    // Dropping a group over the body of another group reorders it just after.
-                    Adorner(items).Update(items.ActualHeight > 0 ? items.ActualHeight - 1 : 0);
-                    e.Effects = DragDropEffects.Move;
-                    return;
-                }
-                if (e.Data.GetDataPresent(TabFormat)) { e.Effects = DragDropEffects.None; return; }
-                int index; double lineY;
-                ComputeItemDrop(items, e, out index, out lineY);
-                Adorner(items).Update(lineY);
-                // Reordering a pin is a move; a FileDrop between rows pins there (creates a shortcut).
-                e.Effects = e.Data.GetDataPresent(PinFormat) ? DragDropEffects.Move : DragDropEffects.Link;
-            };
-            items.DragLeave += (s, e) => HideAdorner(items);
-            items.Drop += (s, e) =>
-            {
-                HideAdorner(items);
-                e.Handled = true;
-                if (e.Data.GetDataPresent(GroupFormat))
-                {
-                    var gr = e.Data.GetData(GroupFormat) as GroupRef;
-                    var src = App.Groups.Groups.FirstOrDefault(g => gr != null && string.Equals(g.FolderPath, gr.FolderPath, StringComparison.OrdinalIgnoreCase));
-                    if (src != null && !ReferenceEquals(src, group)) ReorderGroupRelative(src, group, true);
-                    return;
-                }
-                int index; double lineY;
-                ComputeItemDrop(items, e, out index, out lineY);
-                if (e.Data.GetDataPresent(DataFormats.FileDrop))
-                {
-                    // Pin files or folders at the drop line. Verification and .lnk writes run on the
-                    // worker so a slow source volume cannot stall the input-attached UI thread.
-                    FolderTreeNode.ClearDropHighlight();
-                    var dropped = e.Data.GetData(DataFormats.FileDrop) as string[];
-                    var tab = group.Active;
-                    int at = index;
-                    WorkQueue.Post(() =>
-                    {
-                        try
-                        {
-                            foreach (var path in dropped ?? new string[0])
-                                if (PathIsReal(path)) { App.Groups.AddPinAtIndex(tab, path, at); at++; }
-                        }
-                        catch (Exception ex) { Log.Error("pin at index", ex); }
-                    });
-                    return;
-                }
-                if (e.Data.GetDataPresent(PinFormat))
-                {
-                    var pr = e.Data.GetData(PinFormat) as PinRef;
-                    if (pr != null) MovePinToIndex(pr.LinkPath, group.Active, index);
-                }
+                if (DragStarted(source, e)) Drag(source, GroupFormat, new GroupRef { Group = block.Group }, e);
             };
         }
 
-        private void ComputeItemDrop(StackPanel items, DragEventArgs e, out int index, out double lineY)
+        private void WireTabDrag(GroupTab source)
         {
-            double y = e.GetPosition(items).Y;
-            index = items.Children.Count;
-            lineY = items.ActualHeight > 0 ? items.ActualHeight - 1 : 0;
-            for (int i = 0; i < items.Children.Count; i++)
+            source.MouseMove += (s, e) =>
             {
-                var child = items.Children[i] as FrameworkElement;
-                if (child == null) continue;
-                double top = child.TranslatePoint(new Point(0, 0), items).Y;
-                double mid = top + child.ActualHeight / 2;
-                if (y < mid) { index = i; lineY = top; return; }
-            }
+                if (DragStarted(source, e)) Drag(source, TabFormat, new TabRef { Tab = source.Tab }, e);
+            };
         }
 
-        private void MovePinToIndex(string linkPath, PinnedTab destTab, int index)
-        {
-            var hit = FindPin(linkPath);
-            if (hit.Item2 == null || destTab == null) return;
-            if (!ReferenceEquals(hit.Item1, destTab)) { App.Groups.MovePinToTab(hit.Item2, destTab); return; }
-            var ordered = destTab.Items.Where(p => !ReferenceEquals(p, hit.Item2)).ToList();
-            if (index < 0) index = 0;
-            if (index > ordered.Count) index = ordered.Count;
-            ordered.Insert(index, hit.Item2);
-            App.Groups.ReorderPins(destTab, ordered);
-        }
-
-        private void MovePinToTabEnd(string linkPath, PinnedTab destTab)
-        {
-            var hit = FindPin(linkPath);
-            if (hit.Item2 != null && destTab != null) App.Groups.MovePinToTab(hit.Item2, destTab);
-        }
-
-        private static Tuple<PinnedTab, PinnedFolder> FindPin(string linkPath)
-        {
-            foreach (var g in App.Groups.Groups)
-                foreach (var t in g.Tabs)
-                {
-                    var hit = t.Items.FirstOrDefault(p => string.Equals(p.LinkPath, linkPath, StringComparison.OrdinalIgnoreCase));
-                    if (hit != null) return Tuple.Create(t, hit);
-                }
-            return Tuple.Create<PinnedTab, PinnedFolder>(null, null);
-        }
-
-        private static Tuple<PinnedGroup, PinnedTab> FindTab(string tabFolder)
-        {
-            foreach (var g in App.Groups.Groups)
-            {
-                var t = g.Tabs.FirstOrDefault(x => string.Equals(x.FolderPath, tabFolder, StringComparison.OrdinalIgnoreCase));
-                if (t != null) return Tuple.Create(g, t);
-            }
-            return Tuple.Create<PinnedGroup, PinnedTab>(null, null);
-        }
-
-        // ---- drag ghost / drop line ----
-        private void StartGhost(FrameworkElement source, MouseEventArgs e)
+        private void Drag(FrameworkElement source, string format, object what, MouseEventArgs e)
         {
             SidebarControl.SuppressAutoHide = true;
             try
             {
-                var layer = AdornerLayer.GetAdornerLayer(Root);
-                if (layer == null) return;
-                _grab = (Vector)e.GetPosition(source);
-                _ghost = new DragGhostAdorner(Root, source, source.RenderSize);
-                layer.Add(_ghost);
-                _ghostLayer = layer;
+                var data = new DataObject();
+                data.SetData(format, what);
+                // A dragged tab has the placeholder in the strip as its preview.
+                if (format != TabFormat) StartGhost(source, e);
+                DragDrop.DoDragDrop(source, data, DragDropEffects.Move);
             }
-            catch (Exception ex) { Log.Error("start ghost", ex); }
+            catch (Exception ex) { Log.Error("drag " + format, ex); }
+            finally
+            {
+                SidebarControl.SuppressAutoHide = false;
+                RemoveTabPlaceholder();
+                EndGhost();
+            }
+        }
+
+        // ---- drag ghost / drop line ----
+
+        private readonly Dictionary<FrameworkElement, DropLineAdorner> _adorners = new Dictionary<FrameworkElement, DropLineAdorner>();
+        private DragGhostAdorner _ghost;
+        private AdornerLayer _ghostLayer;
+        private Vector _grab;
+
+        private void StartGhost(FrameworkElement source, MouseEventArgs e)
+        {
+            var layer = AdornerLayer.GetAdornerLayer(Root);
+            if (layer == null) return;
+            _grab = (Vector)e.GetPosition(source);
+            _ghost = new DragGhostAdorner(Root, source, source.RenderSize);
+            layer.Add(_ghost);
+            _ghostLayer = layer;
         }
 
         private void UpdateGhost(DragEventArgs e)
@@ -562,8 +437,7 @@ namespace QuickPane.UI
 
         private void EndGhost()
         {
-            SidebarControl.SuppressAutoHide = false;
-            try { if (_ghost != null && _ghostLayer != null) _ghostLayer.Remove(_ghost); } catch { }
+            if (_ghost != null) _ghostLayer.Remove(_ghost);
             _ghost = null; _ghostLayer = null;
             FolderTreeNode.ClearDropHighlight(); // no row keeps a drag highlight after any drag ends
         }
@@ -585,8 +459,10 @@ namespace QuickPane.UI
             if (_adorners.TryGetValue(host, out a)) a.Hide();
         }
 
-        private sealed class PinRef { public string LinkPath { get; set; } }
-        private sealed class GroupRef { public string FolderPath { get; set; } }
-        private sealed class TabRef { public string GroupFolder { get; set; } public string TabFolder { get; set; } }
+        // Called after a rebuild. Drop lines of headers and rows that are no longer on screen are let go.
+        private void ForgetOldAdorners()
+        {
+            foreach (var host in _adorners.Keys.Where(h => !Root.IsAncestorOf(h)).ToList()) _adorners.Remove(host);
+        }
     }
 }

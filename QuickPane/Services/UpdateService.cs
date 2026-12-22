@@ -65,24 +65,33 @@ namespace QuickPane.Services
         }
 
         /// <summary>"3.9.0", trimmed of a trailing zero revision so it reads like the release tag.</summary>
-        public static string CurrentDisplay
+        public static string CurrentDisplay { get { return Display(Current); } }
+
+        /// <summary>A version the way release tags write it. A tag can have 2, 3 or 4 numbers.</summary>
+        internal static string Display(Version v)
         {
-            get
-            {
-                var v = Current;
-                return v.Revision > 0 ? v.ToString(4) : v.ToString(3);
-            }
+            return v.ToString(v.Build < 0 ? 2 : v.Revision > 0 ? 4 : 3);
         }
 
-        /// <summary>Ask GitHub for the latest release on the worker, then hand the answer to
-        /// <paramref name="done"/> on the UI thread. Never throws at the caller.</summary>
+        private static readonly TimeSpan AskAgainAfter = TimeSpan.FromHours(1), AskAgainAfterFailure = TimeSpan.FromMinutes(5);
+        private static UpdateCheckResult _last;
+        private static DateTime _askAgainAt;
+
+        /// <summary>Ask GitHub for the latest release on a background thread, then hand the answer to
+        /// <paramref name="done"/> on the UI thread. An answer is used for an hour, and a failed check for 5
+        /// minutes. The Settings window asks every time it redraws, and GitHub allows 60 requests an hour.</summary>
         public static void CheckAsync(Action<UpdateCheckResult> done)
         {
-            if (done == null) return;
-            WorkQueue.Post(() =>
+            if (_last != null && DateTime.UtcNow < _askAgainAt) { done(_last); return; }
+            WorkQueue.PostNetworkCheck(() =>
             {
                 var result = Check();
-                WorkQueue.PostUI(() => done(result));
+                WorkQueue.PostUI(() =>
+                {
+                    _last = result;
+                    _askAgainAt = DateTime.UtcNow + (result.Error == null ? AskAgainAfter : AskAgainAfterFailure);
+                    done(result);
+                });
             });
         }
 

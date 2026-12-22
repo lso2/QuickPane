@@ -7,6 +7,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Documents;
 using System.Windows.Input;
@@ -49,7 +50,7 @@ namespace QuickPane.UI
         {
             var s = _settings.Current;
             var p = s.SshProfiles[index];
-            bool connected = SshfsService.IsMounted(p.Name);
+            bool connected = SshfsService.IsMounted(p);
 
             var border = new Border
             {
@@ -67,11 +68,12 @@ namespace QuickPane.UI
             var header = new Grid { Margin = new Thickness(0, 0, 0, 6) };
             header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            var nameBox = new TextBox { Text = p.Name, FontSize = 13, FontWeight = FontWeights.SemiBold, BorderThickness = new Thickness(0), Background = Brushes.Transparent };
+            var nameBox = UiHelpers.FieldBox(p.Name, "Name of the connection");
+            nameBox.FontWeight = FontWeights.SemiBold;
             nameBox.LostKeyboardFocus += (a, b) => { p.Name = nameBox.Text; _settings.Save(); };
             Grid.SetColumn(nameBox, 0); header.Children.Add(nameBox);
             var del = TextButton("✕");
-            del.ToolTip = "Remove connection";
+            UiHelpers.NameButton(del, "Remove connection");
             del.Click += (a, b) =>
             {
                 if (connected) SshfsService.Unmount(p);
@@ -83,11 +85,11 @@ namespace QuickPane.UI
             sp.Children.Add(header);
 
             sp.Children.Add(ProfileFieldLabel("Hostname"));
-            sp.Children.Add(SshTextRow(p.Hostname, v => { p.Hostname = v; _settings.Save(); }));
+            sp.Children.Add(SshTextRow("Hostname", p.Hostname, v => { p.Hostname = v; _settings.Save(); }));
             sp.Children.Add(ProfileFieldLabel("Port"));
-            sp.Children.Add(BuildStepper(p.Port, 1, 65535, 1, v => { p.Port = v; _settings.Save(); }));
+            sp.Children.Add(BuildStepper("Port", p.Port, 1, 65535, 1, v => { p.Port = v; _settings.Save(); }));
             sp.Children.Add(ProfileFieldLabel("Auto-login username"));
-            sp.Children.Add(SshTextRow(p.Username, v => { p.Username = v; _settings.Save(); }));
+            sp.Children.Add(SshTextRow("Auto-login username", p.Username, v => { p.Username = v; _settings.Save(); }));
 
             sp.Children.Add(ProfileFieldLabel("Authentication"));
             var keyRadio = ModeRadioGroup("qpAuth" + index, "Private key", p.AuthMethod == "key", () => { p.AuthMethod = "key"; _settings.Save(); BuildUI(); });
@@ -103,31 +105,42 @@ namespace QuickPane.UI
             else
             {
                 sp.Children.Add(ProfileFieldLabel("Auto-login password"));
-                var pwBox = new PasswordBox { FontSize = 11 };
-                pwBox.Password = p.Password;
+                var pwBox = new PasswordBox
+                {
+                    FontSize = 12,
+                    Padding = new Thickness(2, 1, 2, 1),
+                    Foreground = UiHelpers.AppBrush("TextPrimary"),
+                    CaretBrush = UiHelpers.AppBrush("TextPrimary"),
+                    Background = UiHelpers.AppBrush("FieldBackground"),
+                    BorderBrush = UiHelpers.AppBrush("FieldBorder"),
+                    Password = p.Password
+                };
+                AutomationProperties.SetName(pwBox, "Auto-login password");
                 pwBox.LostKeyboardFocus += (a, b) => { p.Password = pwBox.Password; _settings.Save(); };
                 sp.Children.Add(pwBox);
             }
 
             sp.Children.Add(ProfileFieldLabel("Remote path"));
-            sp.Children.Add(SshTextRow(p.RemotePath, v => { p.RemotePath = v; _settings.Save(); }));
+            sp.Children.Add(SshTextRow("Remote path", p.RemotePath, v => { p.RemotePath = v; _settings.Save(); }));
             sp.Children.Add(ProfileFieldLabel("Drive letter"));
-            sp.Children.Add(SshTextRow(p.DriveLetter, v => { p.DriveLetter = v; _settings.Save(); }));
+            sp.Children.Add(SshTextRow("Drive letter", p.DriveLetter, v => { p.DriveLetter = v; _settings.Save(); }));
             sp.Children.Add(ProfileFieldLabel("Keepalive: seconds between packets"));
-            sp.Children.Add(BuildStepper(p.KeepAliveInterval, 0, 300, 5, v => { p.KeepAliveInterval = v; _settings.Save(); }));
+            sp.Children.Add(BuildStepper("Keepalive seconds", p.KeepAliveInterval, 0, 300, 5, v => { p.KeepAliveInterval = v; _settings.Save(); }));
             sp.Children.Add(ModeCheck("Reconnect automatically", p.Reconnect, on => { p.Reconnect = on; _settings.Save(); }));
 
             var actionRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 8, 0, 0) };
             var connBtn = TextButton(connected ? "Disconnect" : "Connect");
             connBtn.Click += (a, b) =>
             {
-                if (connected) SshfsService.Unmount(p);
-                else
+                connBtn.IsEnabled = false; // the card is built again when the connection is made or ended
+                if (connected) { SshfsService.Unmount(p); return; }
+                connBtn.Content = "Connecting...";
+                SshfsService.Connect(p, problem =>
                 {
-                    var err = SshfsService.Mount(p);
-                    if (err != null) { WinForms.MessageBox.Show(err, "QuickPane"); return; }
-                }
-                BuildUI();
+                    connBtn.IsEnabled = true;
+                    connBtn.Content = "Connect";
+                    WinForms.MessageBox.Show(problem, "QuickPane");
+                });
             };
             actionRow.Children.Add(connBtn);
             if (connected)
@@ -153,10 +166,11 @@ namespace QuickPane.UI
             var row = new Grid { Margin = new Thickness(0, 0, 0, 4) };
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            var box = new TextBox { Text = p.PrivateKeyPath, FontSize = 11, VerticalContentAlignment = VerticalAlignment.Center };
+            var box = UiHelpers.FieldBox(p.PrivateKeyPath, "Private key file");
             box.LostKeyboardFocus += (a, b) => { p.PrivateKeyPath = box.Text; _settings.Save(); };
             Grid.SetColumn(box, 0); row.Children.Add(box);
             var browse = TextButton("...");
+            AutomationProperties.SetName(browse, "Browse for the private key file");
             browse.Margin = new Thickness(4, 0, 0, 0);
             browse.ToolTip = "PuTTY keys must be converted first: PuTTYgen -> Conversions -> Export OpenSSH key";
             browse.Click += (a, b) =>
@@ -169,9 +183,10 @@ namespace QuickPane.UI
             return row;
         }
 
-        private FrameworkElement SshTextRow(string value, Action<string> onCommit)
+        private FrameworkElement SshTextRow(string name, string value, Action<string> onCommit)
         {
-            var box = new TextBox { Text = value, FontSize = 11, Margin = new Thickness(0, 0, 0, 4) };
+            var box = UiHelpers.FieldBox(value, name);
+            box.Margin = new Thickness(0, 0, 0, 4);
             box.LostKeyboardFocus += (a, b) => onCommit(box.Text);
             box.KeyDown += (a, b) => { if (b.Key == Key.Enter) onCommit(box.Text); };
             return box;
@@ -221,11 +236,9 @@ namespace QuickPane.UI
 
         private static string NextFreeDriveLetter()
         {
+            var used = System.IO.Directory.GetLogicalDrives(); // the names alone, with no access to the drives
             for (char c = 'S'; c <= 'Z'; c++)
-            {
-                string letter = c + ":";
-                if (!System.IO.Directory.Exists(letter + @"\")) return letter;
-            }
+                if (!used.Contains(c + @":\")) return c + ":";
             return "S:";
         }
 
@@ -270,7 +283,7 @@ namespace QuickPane.UI
                      + "drive letters once both are installed.",
                 FontSize = 12,
                 TextWrapping = TextWrapping.Wrap,
-                Opacity = 0.75,
+                Opacity = UiHelpers.Faded(0.75),
                 Foreground = UiHelpers.AppBrush("TextSecondary"),
                 Margin = new Thickness(0, 10, 0, 0)
             });
@@ -314,6 +327,7 @@ namespace QuickPane.UI
             btn.Margin = new Thickness(10, 0, 0, 0);
             btn.VerticalAlignment = VerticalAlignment.Center;
             btn.Click += (a, b) => OpenUrl(url);
+            AutomationProperties.SetName(btn, "Download " + name);
             Grid.SetColumn(btn, 2);
             grid.Children.Add(btn);
 
@@ -345,6 +359,7 @@ namespace QuickPane.UI
             Grid.SetColumn(box, 0);
             grid.Children.Add(box);
 
+            AutomationProperties.SetName(box, "Install commands");
             var copy = TextButton("Copy");
             copy.Margin = new Thickness(8, 0, 0, 0);
             copy.VerticalAlignment = VerticalAlignment.Top;

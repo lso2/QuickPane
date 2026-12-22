@@ -1,45 +1,43 @@
+// ThemeService.cs
+// Purpose: applies Windows' dark, light or contrast colors to the app and follows changes to them.
+// Reason: the pane is part of Explorer's window and matches it without a restart.
+// Defines: ThemeService.
+// Doc: docs/notes/QuickPane/Services/ThemeService.cs.md
 using System;
 using System.Windows;
-using System.Windows.Media;
 using Microsoft.Win32;
 
 namespace QuickPane.Services
 {
     /// <summary>
-    /// Owns the active theme. Reads AppsUseLightTheme and AccentColor from the registry, loads the
-    /// matching ResourceDictionary, and overrides the accent brushes from the live system accent.
-    /// SystemEvents.UserPreferenceChanged fires when the user flips dark/light or changes accent, so
-    /// the sidebar restyles with no restart.
+    /// Loads the theme file for dark, light or a contrast theme. Windows announces many kinds of setting
+    /// changes, and ThemeChanged is raised only when the colors are different after one of them.
     /// </summary>
     public sealed class ThemeService : IDisposable
     {
         public event Action ThemeChanged;
 
-        public bool IsDark { get; private set; }
-        public Color Accent { get; private set; } = Color.FromArgb(0xFF, 0x00, 0x78, 0xD4);
-
         private const string PersonalizeKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize";
         private ResourceDictionary _current;
+        private string _look;   // what _current was loaded for
 
-        public void Start()
-        {
-            ReadRegistry();
-            SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
-        }
+        public void Start() { SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged; }
 
+        /// <summary>Load the theme file for Windows' present colors, unless it is loaded already.</summary>
         public void Apply()
         {
             var app = Application.Current;
             if (app == null) return;
 
-            var uri = IsDark
-                ? new Uri("/QuickPane;component/Themes/Theme.Dark.xaml", UriKind.Relative)
-                : new Uri("/QuickPane;component/Themes/Theme.Light.xaml", UriKind.Relative);
+            bool contrast = ContrastColors.On;
+            string file = contrast ? "Theme.Contrast.xaml" : ReadIsDark() ? "Theme.Dark.xaml" : "Theme.Light.xaml";
+            string look = contrast ? file + " " + ContrastColors.All : file;
+            if (look == _look) return;
 
             ResourceDictionary dict;
             try
             {
-                dict = (ResourceDictionary)Application.LoadComponent(uri);
+                dict = (ResourceDictionary)Application.LoadComponent(new Uri("/QuickPane;component/Themes/" + file, UriKind.Relative));
             }
             catch (Exception ex)
             {
@@ -47,18 +45,11 @@ namespace QuickPane.Services
                 return;
             }
 
-            // Override accent brushes from the live system accent so it always matches Windows.
-            var accentBrush = new SolidColorBrush(Accent); accentBrush.Freeze();
-            var accentSoft = new SolidColorBrush(WithAlpha(Accent, 0x33)); accentSoft.Freeze();
-            var accentHover = new SolidColorBrush(WithAlpha(Accent, 0x26)); accentHover.Freeze();
-            dict["AccentBrush"] = accentBrush;
-            dict["ItemActiveBackground"] = accentSoft;
-            dict["ItemHoverBackground"] = accentHover;
-
             var merged = app.Resources.MergedDictionaries;
             if (_current != null) merged.Remove(_current);
             merged.Add(dict);
             _current = dict;
+            _look = look;
 
             ThemeChanged?.Invoke();
         }
@@ -67,64 +58,18 @@ namespace QuickPane.Services
         /// is a no-op kept for call-site clarity. It exists so callers do not have to know that.</summary>
         public void AttachWindow(Window window) { }
 
-        private void ReadRegistry()
+        private static bool ReadIsDark()
         {
             try
             {
                 using (var key = Registry.CurrentUser.OpenSubKey(PersonalizeKey))
-                {
-                    if (key != null)
-                    {
-                        var light = key.GetValue("AppsUseLightTheme");
-                        IsDark = light is int && (int)light == 0;
-
-                        var accent = key.GetValue("AccentColor");
-                        if (accent is int) Accent = AbgrToColor(unchecked((uint)(int)accent));
-                    }
-                    else
-                    {
-                        IsDark = false;
-                    }
-                }
+                    return key != null && Equals(key.GetValue("AppsUseLightTheme"), 0);
             }
-            catch (Exception ex)
-            {
-                Log.Error("theme registry read failed", ex);
-                IsDark = false;
-            }
+            catch (Exception ex) { Log.Error("theme registry read failed", ex); return false; }
         }
 
-        private void OnUserPreferenceChanged(object sender, UserPreferenceChangedEventArgs e)
-        {
-            if (e.Category != UserPreferenceCategory.General &&
-                e.Category != UserPreferenceCategory.Color &&
-                e.Category != UserPreferenceCategory.VisualStyle)
-                return;
-
-            var app = Application.Current;
-            if (app == null) return;
-            app.Dispatcher.BeginInvoke(new Action(() =>
-            {
-                ReadRegistry();
-                Apply();
-            }));
-        }
-
-        // Registry AccentColor is 0xAABBGGRR; WPF wants ARGB.
-        private static Color AbgrToColor(uint v)
-        {
-            byte a = (byte)((v >> 24) & 0xFF);
-            byte b = (byte)((v >> 16) & 0xFF);
-            byte g = (byte)((v >> 8) & 0xFF);
-            byte r = (byte)(v & 0xFF);
-            if (a == 0) a = 0xFF;
-            return Color.FromArgb(a, r, g, b);
-        }
-
-        private static Color WithAlpha(Color c, byte a)
-        {
-            return Color.FromArgb(a, c.R, c.G, c.B);
-        }
+        // Raised on a thread of its own for every kind of setting.
+        private void OnUserPreferenceChanged(object sender, UserPreferenceChangedEventArgs e) { WorkQueue.PostUI(Apply); }
 
         public void Dispose()
         {

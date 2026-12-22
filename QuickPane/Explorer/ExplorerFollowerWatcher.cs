@@ -8,7 +8,6 @@ using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Interop;
-using System.Windows.Media;
 using System.Windows.Threading;
 using QuickPane.Interop;
 using QuickPane.Services;
@@ -39,7 +38,7 @@ namespace QuickPane.Explorer
             _fg = new WinEventHook(NM.EVENT_SYSTEM_FOREGROUND, NM.EVENT_SYSTEM_FOREGROUND);
             _fg.Event += OnFg; _fg.Install();
 
-            _sweep = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(700) };
+            _sweep = new DispatcherTimer(DispatcherPriority.Render) { Interval = TimeSpan.FromMilliseconds(700) };
             _sweep.Tick += (s, e) => Rescan();
             _sweep.Start();
 
@@ -189,6 +188,7 @@ namespace QuickPane.Explorer
         private bool _havePos;
         private NM.RECT _lastVisible;
         private int _placementLogs, _makeRoomLogs;   // first few per pane only
+        private volatile bool _makingRoom;
 
         public IntPtr Handle { get { return _handle; } }
 
@@ -199,9 +199,9 @@ namespace QuickPane.Explorer
         {
             _cab = cab;
             _navOverride = navigate; // null -> drive an Explorer window; set -> drive e.g. a file dialog
-            bool dark = App.Theme != null && App.Theme.IsDark;
             var sidebar = new SidebarControl();
             sidebar.HostApp = hostApp;  // set before Attach, which is what builds the sections
+            sidebar.HostWindow = navigate == null ? cab : IntPtr.Zero;
             _sidebar = sidebar;
             sidebar.SetResizeFromLeft(true); // outer (left) edge resizes; right stays flush to the window
             sidebar.Attach(NavigateThis);
@@ -216,12 +216,12 @@ namespace QuickPane.Explorer
                 ShowActivated = false,   // do not steal focus when it appears
                 Topmost = false,         // sit at its Explorer window's z-level, never forced above other windows
                 Title = "QuickPane",
-                Background = new SolidColorBrush(dark ? Color.FromRgb(0x20, 0x20, 0x20) : Color.FromRgb(0xF3, 0xF3, 0xF3)),
                 Content = sidebar,
                 Width = 220,
                 Height = 400,
                 Visibility = Visibility.Hidden
             };
+            _window.SetResourceReference(Window.BackgroundProperty, "PaneBase");
             App.Theme?.AttachWindow(_window);
             _window.SourceInitialized += (s, e) =>
             {
@@ -296,7 +296,7 @@ namespace QuickPane.Explorer
         /// border on every pass.</summary>
         private void MakeRoom(int shortfall, NM.RECT wa)
         {
-            if (shortfall <= 0 || !NM.IsWindow(_cab)) return;
+            if (shortfall <= 0 || _makingRoom || !NM.IsWindow(_cab)) return;
             bool log = _makeRoomLogs < 3;
             if (log) _makeRoomLogs++;
             if (NM.IsZoomed(_cab) || NM.IsIconic(_cab))
@@ -319,8 +319,13 @@ namespace QuickPane.Explorer
                     return; // too little left to be worth reshaping the window
                 }
             }
-            NM.SetWindowPos(_cab, IntPtr.Zero, newLeft, wr.Top, w, h,
-                NM.SWP_NOZORDER | NM.SWP_NOACTIVATE);
+            // The window's own location event places the pane again after the move.
+            _makingRoom = true;
+            WorkQueue.RunWindowMove(() =>
+            {
+                try { NM.SetWindowPos(_cab, IntPtr.Zero, newLeft, wr.Top, w, h, NM.SWP_NOZORDER | NM.SWP_NOACTIVATE); }
+                finally { _makingRoom = false; }
+            });
             if (log) Log.Info("made room beside window " + _cab.ToString("X") + ": moved from x=" + wr.Left + " w=" + wr.Width +
                 " to x=" + newLeft + " w=" + w + ".");
         }

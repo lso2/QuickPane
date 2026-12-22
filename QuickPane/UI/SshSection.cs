@@ -1,3 +1,8 @@
+// SshSection.cs
+// Purpose: the SSH section: a row for each saved connection, with Connect on the ones that are not connected.
+// Reason: a connected server is a drive and opens out into its folders like any other.
+// Defines: SshSection.
+// Doc: docs/notes/QuickPane/UI/SshSection.cs.md
 using System;
 using System.Windows;
 using System.Windows.Controls;
@@ -7,63 +12,81 @@ using QuickPane.Services;
 
 namespace QuickPane.UI
 {
-    /// <summary>
-    /// Sidebar section listing saved SSH connections. A connected profile renders as an expandable
-    /// root node pointing at its mounted drive, exactly like the Linux section points at \\wsl$. A
-    /// disconnected profile renders as a plain row with a Connect action instead of an expander.
-    /// </summary>
     internal sealed class SshSection : UserControl
     {
-        private readonly StackPanel _root = new StackPanel();
-        private bool _expanded = true;
+        private readonly SectionFrame _frame;
+        private Action<string> _navigate;
+        private bool _wired, _detached;
 
         public SshSection()
         {
+            var root = new StackPanel();
             Focusable = false;
-            Content = _root;
+            Content = root;
+            _frame = new SectionFrame(root, "ssh", "SSH", FillRows);
+            // Windows theme changes unload a pane's content and load it again.
+            Loaded += (s, e) => { if (!_wired) { Wire(); Refresh(); } };
+            Unloaded += (s, e) => Unwire();
+        }
+
+        private void Wire()
+        {
+            if (_wired || _detached) return;
+            _wired = true;
+            SshfsService.MountStatusChanged += Refresh;
+        }
+
+        private void Unwire()
+        {
+            if (!_wired) return;
+            _wired = false;
+            SshfsService.MountStatusChanged -= Refresh;
+        }
+
+        /// <summary>Release this section for good. Called by the pane, because a pane hosted in an
+        /// HwndSource never raises Unloaded.</summary>
+        public void Detach()
+        {
+            _detached = true;
+            Unwire();
         }
 
         public void Build(Action<string> navigate)
         {
-            _root.Children.Clear();
-            if (App.Settings == null) return;
-            var profiles = App.Settings.Current.SshProfiles;
-            if (profiles == null || profiles.Count == 0) return;
-
-            var items = new StackPanel();
-            RotateTransform chevron = null;
-            TextBlock label;
-            _expanded = UiState.GetExpanded("section:ssh");
-            var header = UiHelpers.BuildHeader(
-                RecentsSection.SectionTitle("ssh", "SSH"),
-                () => { _expanded = !_expanded; UiState.SetExpanded("section:ssh", _expanded); UiHelpers.ToggleExpand(items, chevron, _expanded); },
-                () => RecentsSection.RenameSectionPrompt("ssh", "SSH"),
-                out chevron, out label);
-            header.ContextMenu = RecentsSection.SectionMenu("ssh", "SSH");
-
-            foreach (var profile in profiles)
-                items.Children.Add(BuildRow(profile, navigate));
-
-            if (_expanded) chevron.Angle = 90;
-            else { items.Visibility = Visibility.Collapsed; items.MaxHeight = 0; }
-
-            _root.Children.Add(header);
-            _root.Children.Add(items);
+            if (_detached) return;
+            _navigate = navigate;
+            Wire();
+            Refresh();
         }
 
-        private static FrameworkElement BuildRow(SshProfile profile, Action<string> navigate)
+        internal void SetSearching(bool searching) { _frame.SetSearching(searching); }
+
+        private void Refresh()
         {
-            bool connected = SshfsService.IsMounted(profile.Name);
+            if (_detached || _navigate == null) return;
+            _frame.Refresh();
+            var pane = SidebarControl.Owning(this);
+            if (pane != null) pane.RowsChanged();
+        }
 
-            if (connected)
-            {
-                string drive = SshfsService.DrivePath(profile);
-                var icon = IconHelper.GetIcon(drive, true, false);
-                var node = new FolderTreeNode(profile.Name, drive, true, navigate, 0, false, icon);
-                node.Row.ContextMenu = BuildMenu(profile, true);
-                return node;
-            }
+        private void FillRows()
+        {
+            _frame.Items.Children.Clear();
+            var profiles = App.Settings.Current.SshProfiles;
+            if (profiles == null) return;
+            foreach (var profile in profiles)
+                _frame.Items.Children.Add(SshfsService.IsMounted(profile) ? ConnectedRow(profile) : DisconnectedRow(profile));
+        }
 
+        private FrameworkElement ConnectedRow(SshProfile profile)
+        {
+            var node = new FolderTreeNode(profile.Name, SshfsService.DrivePath(profile), true, _navigate, 0);
+            UiHelpers.MenuOnOpen(node.Row, m => FillMenu(m, "Disconnect", () => SshfsService.Unmount(profile)));
+            return node;
+        }
+
+        private static FrameworkElement DisconnectedRow(SshProfile profile)
+        {
             var row = new Grid { Margin = new Thickness(6, 2, 8, 2), Background = Brushes.Transparent };
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -72,7 +95,7 @@ namespace QuickPane.UI
             {
                 Text = profile.Name,
                 FontSize = 12,
-                Opacity = 0.6,
+                Opacity = UiHelpers.Faded(0.6),
                 VerticalAlignment = VerticalAlignment.Center,
                 TextTrimming = TextTrimming.CharacterEllipsis,
                 Foreground = UiHelpers.AppBrush("TextPrimary")
@@ -91,35 +114,32 @@ namespace QuickPane.UI
                 Foreground = UiHelpers.AppBrush("TextPrimary"),
                 Cursor = System.Windows.Input.Cursors.Hand
             };
-            connect.Click += (s, e) =>
+            Action start = () =>
             {
-                var err = SshfsService.Mount(profile);
-                if (err != null) System.Windows.Forms.MessageBox.Show(err, "QuickPane");
+                connect.IsEnabled = false;
+                connect.Content = "Connecting...";
+                SshfsService.Connect(profile, problem =>
+                {
+                    connect.IsEnabled = true;
+                    connect.Content = "Connect";
+                    System.Windows.Forms.MessageBox.Show(problem, "QuickPane");
+                });
             };
+            connect.Click += (s, e) => start();
             Grid.SetColumn(connect, 1);
             row.Children.Add(connect);
-            row.ContextMenu = BuildMenu(profile, false);
+            UiHelpers.MenuOnOpen(row, m => FillMenu(m, "Connect", start));
             return row;
         }
 
-        private static ContextMenu BuildMenu(SshProfile profile, bool connected)
+        private static void FillMenu(ContextMenu menu, string header, Action action)
         {
-            var menu = new ContextMenu();
-            var item = new MenuItem { Header = connected ? "Disconnect" : "Connect" };
-            item.Click += (s, e) =>
-            {
-                if (connected) SshfsService.Unmount(profile);
-                else
-                {
-                    var err = SshfsService.Mount(profile);
-                    if (err != null) System.Windows.Forms.MessageBox.Show(err, "QuickPane");
-                }
-            };
+            var item = new MenuItem { Header = header };
+            item.Click += (s, e) => action();
             menu.Items.Add(item);
             var settings = new MenuItem { Header = "SSH connection settings..." };
             settings.Click += (s, e) => App.ShowSettings();
             menu.Items.Add(settings);
-            return menu;
         }
     }
 }

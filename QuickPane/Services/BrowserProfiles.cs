@@ -55,49 +55,68 @@ namespace QuickPane.Services
             return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), rel);
         }
 
-        /// <summary>The profiles of the program at <paramref name="exePath"/>, newest naming first, or an
-        /// empty list for anything that is not a browser this can read.</summary>
-        public static List<Profile> For(string exePath)
+        // The profiles read last, by program path. The rows are built from this copy, with no disk access.
+        private sealed class Known
         {
-            var list = new List<Profile>();
-            if (string.IsNullOrWhiteSpace(exePath)) return list;
-
-            try
-            {
-                var leaf = Path.GetFileName(exePath);
-                if (string.Equals(leaf, "firefox.exe", StringComparison.OrdinalIgnoreCase))
-                    return Firefox();
-
-                var dir = ChromiumDataDir(exePath);
-                if (dir != null) return ChromiumOrLastGood(dir);
-            }
-            catch (Exception ex) { Log.Info("reading the profiles of '" + exePath + "' failed: " + ex.GetType().Name + ": " + ex.Message); }
-
-            return list;
+            public List<Profile> Profiles;
+            public DateTime Written;     // write time of the file they came from
         }
 
-        // Last profile list read per user-data folder. Chromium locks Local State for the moment it rewrites
-        // the file, and a read that lands in that moment gets this copy.
-        private static readonly Dictionary<string, List<Profile>> LastGood =
-            new Dictionary<string, List<Profile>>(StringComparer.OrdinalIgnoreCase);
-        private static readonly object LastGoodGate = new object();
+        private static readonly Dictionary<string, Known> Read =
+            new Dictionary<string, Known>(StringComparer.OrdinalIgnoreCase);
 
-        private static List<Profile> ChromiumOrLastGood(string dir)
+        /// <summary>The profiles of the program at <paramref name="exePath"/> as read last, or an empty list
+        /// for anything that is not a browser this can read.</summary>
+        public static List<Profile> For(string exePath)
+        {
+            Known known;
+            lock (Read)
+                return exePath != null && Read.TryGetValue(exePath, out known) ? known.Profiles : new List<Profile>();
+        }
+
+        /// <summary>Read a browser's profile list again if its file has changed. True when the list is
+        /// different from the one read before. Background threads only.</summary>
+        public static bool Refresh(string exePath)
         {
             try
             {
-                var list = Chromium(dir);
-                lock (LastGoodGate) LastGood[dir] = list;
-                return list;
+                bool firefox;
+                var file = ProfileFile(exePath, out firefox);
+                if (file == null || !File.Exists(file)) return false;
+
+                Known known;
+                lock (Read) Read.TryGetValue(exePath, out known);
+                var written = File.GetLastWriteTimeUtc(file);
+                if (known != null && known.Written == written) return false;
+
+                var list = firefox ? Firefox(file) : Chromium(file);
+                lock (Read) Read[exePath] = new Known { Profiles = list, Written = written };
+                return known == null ? list.Count > 1 : Describe(list) != Describe(known.Profiles);
             }
-            catch (IOException ex)
+            catch (Exception ex)
             {
-                List<Profile> cached;
-                lock (LastGoodGate) LastGood.TryGetValue(dir, out cached);
-                Log.Info("reading the profiles in '" + dir + "' failed: " + ex.Message + " " +
-                    (cached != null ? "The " + cached.Count + " profiles read earlier are shown." : "No earlier read exists for this browser."));
-                return cached != null ? new List<Profile>(cached) : new List<Profile>();
+                // A browser locks the file for the moment it rewrites it. The list read before stays in use.
+                Log.Info("reading the profiles of '" + exePath + "' failed: " + ex.GetType().Name + ": " + ex.Message);
+                return false;
             }
+        }
+
+        private static string Describe(List<Profile> list)
+        {
+            return string.Join("|", list.Select(p => p.Name + ">" + p.Arguments));
+        }
+
+        private static string ProfileFile(string exePath, out bool firefox)
+        {
+            firefox = false;
+            if (string.IsNullOrWhiteSpace(exePath)) return null;
+            if (string.Equals(Path.GetFileName(exePath), "firefox.exe", StringComparison.OrdinalIgnoreCase))
+            {
+                firefox = true;
+                return Path.Combine(Roaming(@"Mozilla\Firefox"), "profiles.ini");
+            }
+            var dir = ChromiumDataDir(exePath);
+            return dir == null ? null : Path.Combine(dir, "Local State");
         }
 
         private static string ChromiumDataDir(string exePath)
@@ -114,15 +133,12 @@ namespace QuickPane.Services
         // ---- Chromium ---------------------------------------------------
 
         /// <summary>
-        /// Chromium lists its profiles in Local State under profile/info_cache, keyed by the folder each
-        /// one lives in and carrying the name the person gave it.
+        /// Chromium lists its profiles in Local State under profile/info_cache, keyed by the folder of each
+        /// one and carrying the name the person gave it.
         /// </summary>
-        private static List<Profile> Chromium(string userDataDir)
+        private static List<Profile> Chromium(string file)
         {
             var list = new List<Profile>();
-            var file = Path.Combine(userDataDir, "Local State");
-            if (!File.Exists(file)) return list;
-
             XElement root;
             // Chromium replaces Local State by renaming a new copy over it, and the open shares delete access for that rename.
             using (var stream = File.Open(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
@@ -160,12 +176,9 @@ namespace QuickPane.Services
         // ---- Firefox ----------------------------------------------------
 
         /// <summary>Firefox keeps a plain ini beside its profiles, one [ProfileN] block each.</summary>
-        private static List<Profile> Firefox()
+        private static List<Profile> Firefox(string file)
         {
             var list = new List<Profile>();
-            var file = Path.Combine(Roaming(@"Mozilla\Firefox"), "profiles.ini");
-            if (!File.Exists(file)) return list;
-
             string current = null;
             foreach (var raw in File.ReadAllLines(file))
             {

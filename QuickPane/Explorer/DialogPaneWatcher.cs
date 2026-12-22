@@ -16,55 +16,26 @@ using NM = QuickPane.Interop.NativeMethods;
 namespace QuickPane.Explorer
 {
     /// <summary>
-    /// Attaches a QuickPane to file Open/Save common dialogs, honouring the same Pane Mode as real
-    /// Explorer windows. Inside mode reparents the pane into the dialog and shifts its content; Beside
-    /// mode places a follower pane against the dialog's edge; Off attaches nothing. Detection works on
-    /// both the classic and the newer dialogs (a #32770 carrying a File name ComboBoxEx32), and the
-    /// dialog is driven through DialogNavigator rather than the Explorer Shell automation.
+    /// Attaches a QuickPane to file Open/Save common dialogs, honoring the same Pane Mode as real
+    /// Explorer windows. Inside mode puts the pane into the dialog; Beside mode places a follower pane
+    /// against the dialog's edge; Off attaches nothing. The dialog is driven through DialogNavigator,
+    /// because the Explorer Shell automation does not reach it.
     /// </summary>
     internal sealed class DialogPaneWatcher : IDisposable
     {
         private readonly Dictionary<IntPtr, FollowerPane> _beside = new Dictionary<IntPtr, FollowerPane>();
         private readonly Dictionary<IntPtr, DialogInsidePane> _inside = new Dictionary<IntPtr, DialogInsidePane>();
-        private WinEventHook _life, _loc, _fg;
+        private WinEventHook _life, _loc, _fg, _press;
         private DispatcherTimer _sweep;
         private string _mode = "inside";
 
-        // Per-HWND detection results. Without this, every foreground change and every sweep pass
-        // re-enumerated the child tree of every open dialog in every app (Photoshop's dialogs have
-        // dozens of children), on the UI thread. "Not a dialog" verdicts are re-checked a few times
-        // shortly after, because dialogs build their controls lazily, then trusted; a "dialog"
-        // verdict is stable. Entries drop when the window is destroyed, which also covers HWND reuse.
-        private sealed class Verdict { public bool IsDialog; public int Tick; public int Rechecks; }
-        private readonly Dictionary<IntPtr, Verdict> _verdicts = new Dictionary<IntPtr, Verdict>();
-        private readonly HashSet<IntPtr> _loggedUnmatched = new HashSet<IntPtr>();
+        // A dialog window can be shown before its controls exist, and a message box never gets the controls
+        // of a file dialog. A window without them is looked at again after each of these waits.
+        private static readonly int[] LookAgainMs = { 40, 80, 160, 320, 640, 1280, 2560 };
+        private readonly HashSet<IntPtr> _looking = new HashSet<IntPtr>();       // another look is due
+        private readonly HashSet<IntPtr> _notFileDialogs = new HashSet<IntPtr>(); // every look is done
         private int _dumpsLogged;
-
-        private bool IsFileDialogCached(IntPtr hwnd)
-        {
-            if (hwnd == IntPtr.Zero) return false;
-            Verdict v;
-            if (_verdicts.TryGetValue(hwnd, out v))
-            {
-                if (v.IsDialog) return true;
-                // Lazily built dialogs: give a "no" up to 6 more chances over the first seconds.
-                if (v.Rechecks >= 6 || Environment.TickCount - v.Tick < 400) return false;
-                v.Rechecks++;
-                v.Tick = Environment.TickCount;
-                v.IsDialog = DialogNavigator.IsFileDialog(hwnd);
-                return v.IsDialog;
-            }
-            if (NM.ClassOf(hwnd) != "#32770" || IsOwnDialog(hwnd))
-            {
-                // Cheap class miss: cache as final so plain windows are never enumerated at all.
-                // QuickPane's own pickers are final misses too (IsOwnDialog).
-                _verdicts[hwnd] = new Verdict { IsDialog = false, Tick = Environment.TickCount, Rechecks = 6 };
-                return false;
-            }
-            var isDialog = DialogNavigator.IsFileDialog(hwnd);
-            _verdicts[hwnd] = new Verdict { IsDialog = isDialog, Tick = Environment.TickCount };
-            return isDialog;
-        }
+        private const int ExitWaitMs = 1000;
 
         private static readonly uint OwnPid = (uint)System.Diagnostics.Process.GetCurrentProcess().Id;
 
@@ -77,35 +48,23 @@ namespace QuickPane.Explorer
             return pid != 0 && pid == OwnPid;
         }
 
-        private void ForgetWindow(IntPtr hwnd)
-        {
-            _verdicts.Remove(hwnd);
-            _loggedUnmatched.Remove(hwnd);
-        }
-
         public void Start()
         {
             _mode = CurrentMode();
 
-            // Through HIDE rather than SHOW: a dialog is hidden before it is destroyed, and that is the
-            // last moment its size can still be put back. Releasing only on DESTROY left the widened
-            // size in place, and the shell records a dialog's size when it closes, so every Save As
-            // reopened wider than the last until its buttons ran past the edge of the screen.
+            // Through HIDE: an app can hide its dialog and work for a while before it destroys it.
             _life = new WinEventHook(NM.EVENT_OBJECT_CREATE, NM.EVENT_OBJECT_HIDE);
             _life.Event += OnLife; _life.Install();
             _loc = new WinEventHook(NM.EVENT_OBJECT_LOCATIONCHANGE, NM.EVENT_OBJECT_LOCATIONCHANGE);
             _loc.Event += OnLoc; _loc.Install();
             _fg = new WinEventHook(NM.EVENT_SYSTEM_FOREGROUND, NM.EVENT_SYSTEM_FOREGROUND);
             _fg.Event += OnFg; _fg.Install();
+            _press = new WinEventHook(NM.EVENT_SYSTEM_CAPTURESTART, NM.EVENT_SYSTEM_MOVESIZEEND);
+            _press.Event += OnPress; _press.Install();
 
-            // A dialog's controls are not all present at creation, so a light sweep catches the ones the
-            // create/show events miss, reapplies inside-mode layout, and prunes closed dialogs. The
-            // verdict cache keeps each pass cheap, so the interval mostly affects late attachment of a
-            // dialog whose SHOW event was missed; the FOREGROUND hook already covers the common case.
-            // Render priority, not the default Background: a Background timer only runs when nothing else
-            // is queued, so on a busy dispatcher it stops firing and a dialog that never takes the
-            // foreground is never attached to at all. Rescan is wrapped because an exception escaping a
-            // Tick tears the timer down for good.
+            // The sweep catches a dialog whose events were missed and prunes closed ones. Render priority: a
+            // Background timer only runs when nothing else is queued. Rescan is wrapped because an exception
+            // that escapes a Tick tears the timer down for good.
             _sweep = new DispatcherTimer(DispatcherPriority.Render)
             {
                 Interval = TimeSpan.FromMilliseconds(1000)
@@ -140,156 +99,179 @@ namespace QuickPane.Explorer
             Rescan();
         }
 
-        private bool IsOwnPane(IntPtr h)
-        {
-            foreach (var kv in _beside) if (kv.Value.Handle == h) return true;
-            return false;
-        }
-
-        // Handles currently having a pane built for them. Building one pumps the message queue, so a
-        // window event delivered during the build re-enters Attach for the same dialog; without this
-        // the re-entrant call finds the dictionaries still empty and builds a second pane on top of
-        // the first.
+        // Handles that a pane is being built for. Building one pumps the message queue, and an event for the
+        // same dialog can come in before the pane is in a dictionary.
         private readonly HashSet<IntPtr> _claiming = new HashSet<IntPtr>();
+
+        // Panes taken out of a dialog that was hidden. Minimizing an app hides its dialog, and restoring the app
+        // shows the same one again.
+        private readonly Dictionary<IntPtr, DialogInsidePane> _takenOut = new Dictionary<IntPtr, DialogInsidePane>();
 
         private bool Attached(IntPtr hwnd)
         {
             return _beside.ContainsKey(hwnd) || _inside.ContainsKey(hwnd) || _claiming.Contains(hwnd);
         }
 
+        // ---- window events ---------------------------------------------------
+
         private void OnLife(uint evt, IntPtr hwnd, int idObject, int idChild, uint thread)
         {
             if (idObject != NM.OBJID_WINDOW || idChild != 0) return;
-            if (evt == NM.EVENT_OBJECT_DESTROY) { ForgetWindow(hwnd); Detach(hwnd); return; }
-            if (evt == NM.EVENT_OBJECT_HIDE) { if (Attached(hwnd)) Detach(hwnd); return; }
-            // Probe on SHOW only: at CREATE the children are not built yet, so every #32770 anywhere
-            // cost a full (and useless) child enumeration just to say "not yet".
-            if (evt != NM.EVENT_OBJECT_SHOW) return;
-            if (!IsOwnPane(hwnd) && IsFileDialogCached(hwnd)) Attach(hwnd);
+            if (evt == NM.EVENT_OBJECT_SHOW) LookAt(hwnd);
+            else if (evt == NM.EVENT_OBJECT_HIDE || evt == NM.EVENT_OBJECT_DESTROY)
+            {
+                _notFileDialogs.Remove(hwnd);
+                Detach(hwnd);
+                if (evt == NM.EVENT_OBJECT_DESTROY) _takenOut.Remove(hwnd);
+            }
         }
 
+        // Location events come in for every window of every app. All of these lookups are local.
         private void OnLoc(uint evt, IntPtr hwnd, int idObject, int idChild, uint thread)
         {
-            if (idObject != NM.OBJID_WINDOW) return;
-            if (_inside.TryGetValue(hwnd, out var win)) { win.Relayout(); if (win.Failed) DemoteToBeside(hwnd); }
-            else if (_beside.TryGetValue(hwnd, out var pane)) PositionBeside(hwnd, pane);
+            if (idObject != NM.OBJID_WINDOW || (_inside.Count == 0 && _beside.Count == 0)) return;
+            DialogInsidePane inside;
+            FollowerPane beside;
+            if (_inside.TryGetValue(hwnd, out inside)) inside.DialogMoved();
+            else if (_beside.TryGetValue(hwnd, out beside)) PositionBeside(hwnd, beside);
+            else if (_inside.TryGetValue(NM.GetParent(hwnd), out inside)) inside.Check(); // a control inside the dialog
         }
 
-        // Attach a file dialog immediately when it gains focus. Log an unmatched #32770 once (with its
-        // child tree) so any unfamiliar picker is easy to diagnose, without flooding the log.
+        // The press on a border, or on the "Hide Folders" button, comes before the first new size of a dialog. That button is
+        // the one toolbar that is directly in the dialog.
+        private void OnPress(uint evt, IntPtr hwnd, int idObject, int idChild, uint thread)
+        {
+            DialogInsidePane inside;
+            if (_inside.Count == 0) return;
+            if (evt == NM.EVENT_SYSTEM_MOVESIZESTART || evt == NM.EVENT_SYSTEM_MOVESIZEEND)
+            {
+                if (_inside.TryGetValue(hwnd, out inside)) inside.Dragged(evt == NM.EVENT_SYSTEM_MOVESIZESTART);
+            }
+            else if (_inside.TryGetValue(NM.GetParent(hwnd), out inside) && NM.ClassOf(hwnd) == "ToolbarWindow32")
+                inside.FoldPressed(evt == NM.EVENT_SYSTEM_CAPTURESTART);
+        }
+
+        // A dialog that got its controls only after the last look is looked at again when it comes to the front.
         private void OnFg(uint evt, IntPtr hwnd, int idObject, int idChild, uint thread)
         {
-            if (idObject != NM.OBJID_WINDOW || idChild != 0 || hwnd == IntPtr.Zero) return;
-            if (IsOwnPane(hwnd)) return;
-            try
+            if (idObject != NM.OBJID_WINDOW || idChild != 0) return;
+            _notFileDialogs.Remove(hwnd);
+            LookAt(hwnd);
+        }
+
+        // ---- finding file dialogs --------------------------------------------
+
+        private void LookAt(IntPtr hwnd)
+        {
+            if (_mode == "off" || hwnd == IntPtr.Zero || NM.ClassOf(hwnd) != "#32770") return;
+            if (Attached(hwnd) || _looking.Contains(hwnd) || IsOwnDialog(hwnd) || IsChild(hwnd)) return;
+            Look(hwnd, 0);
+        }
+
+        // A page of a settings dialog has the class of a dialog as well.
+        private static bool IsChild(IntPtr hwnd)
+        {
+            return (NM.GetWindowLongPtr(hwnd, NM.GWL_STYLE).ToInt64() & NM.WS_CHILD) != 0;
+        }
+
+        private void Look(IntPtr hwnd, int looks)
+        {
+            var kind = DialogNavigator.Classify(hwnd);
+            if (kind != DialogNavigator.DialogKind.NotReady) { Attach(hwnd, kind); return; }
+            if (looks == LookAgainMs.Length)
             {
-                if (IsFileDialogCached(hwnd)) { Attach(hwnd); return; }
-                // Diagnose unfamiliar pickers once per window, not on every focus change: the same
-                // Photoshop dialog used to dump its child tree into the log a dozen times a session.
-                if (NM.ClassOf(hwnd) == "#32770" && _loggedUnmatched.Add(hwnd) && _dumpsLogged < 12)
-                {
-                    _dumpsLogged++;
-                    Log.Info("FG #32770 not matched as file dialog; children: " + DumpChildren(hwnd));
-                }
+                _notFileDialogs.Add(hwnd);
+                // The controls of an unfamiliar picker go to the log, for the first few windows of a session.
+                if (_dumpsLogged++ < 12)
+                    Log.Info("dialog " + hwnd.ToString("X") + " of " + DialogNavigator.Owner(hwnd) + " is not a file dialog; children: " + DumpChildren(hwnd));
+                return;
             }
-            catch (Exception ex) { Log.Error("dialog fg", ex); }
+            _looking.Add(hwnd);
+            var wait = new DispatcherTimer(DispatcherPriority.Normal) { Interval = TimeSpan.FromMilliseconds(LookAgainMs[looks]) };
+            wait.Tick += (s, e) =>
+            {
+                wait.Stop();
+                _looking.Remove(hwnd);
+                if (_mode != "off" && NM.IsWindowVisible(hwnd) && !Attached(hwnd)) Look(hwnd, looks + 1);
+            };
+            wait.Start();
         }
 
-        // A width change can be the person dragging the corner, and apps with such a dialog go beside for
-        // this session only. Apps whose dialogs put their controls back are kept across restarts in
-        // BesideApps. Windows reuses pids, and both lists key on process name.
-        private static readonly HashSet<string> _besideThisSession =
-            new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        // ---- attaching -------------------------------------------------------
 
-        /// <summary>Forget every app on the beside list, this session's and the stored one. Their next
-        /// dialogs try the inside pane again. Returns how many apps were forgotten.</summary>
-        internal static int ClearBesideList()
+        /// <summary>Why a dialog gets a beside pane, or null for an inside one.</summary>
+        private string BesideReason(string owner, DialogNavigator.DialogKind kind)
         {
-            int n = _besideThisSession.Count;
-            _besideThisSession.Clear();
-            return n + BesideApps.Clear();
-        }
-
-        /// <summary>Why this app's dialogs skip the inside attempt, or null when they do not.</summary>
-        private static string BesideReason(string owner)
-        {
+            if (_mode == "beside") return "pane mode is beside";
+            // comdlg32 lays these out itself, and they break when their controls are moved.
+            if (kind == DialogNavigator.DialogKind.Classic) return "classic comdlg32 dialog";
             if (IsKnownHostile(owner)) return "Photoshop dialogs run their own layout";
             if (BesideApps.Contains(owner)) return "this app's dialogs put their controls back over the inside pane before";
-            if (_besideThisSession.Contains(owner)) return "a dialog of this app changed width under the inside pane earlier this session";
             return null;
         }
 
+        // Apps known to run their own dialog layout, which fights the inside pane.
+        private static bool IsKnownHostile(string processName)
+        {
+            return processName.IndexOf("photoshop", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
         /// <summary>Navigation for a dialog's pane. It records the folder for Recent Apps and drives the
-        /// dialog on the worker thread, away from the input-attached UI thread.</summary>
+        /// dialog on the navigation thread, away from the input-attached UI thread.</summary>
         private static Action<string> DialogNav(IntPtr hwnd)
         {
             var ownerExe = NM.ExePathOf(hwnd);
             return p =>
             {
                 App.RecentApps?.RecordDialog(ownerExe, p);
-                WorkQueue.Post(() => DialogNavigator.Navigate(hwnd, p));
+                WorkQueue.PostNavigation(() => DialogNavigator.Navigate(hwnd, p));
             };
         }
 
-        /// <summary>Build a beside pane for the dialog. A null reason skips the log line.</summary>
-        private void AttachBeside(IntPtr hwnd, Action<string> nav, string owner, string reason)
+        private void Attach(IntPtr hwnd, DialogNavigator.DialogKind kind)
         {
-            if (reason != null)
-                Log.Info("the " + owner + " dialog " + hwnd.ToString("X") + " gets a beside pane (" + reason + ").");
-            var pane = new FollowerPane(hwnd, nav, owner);
-            _beside[hwnd] = pane;
-            PositionBeside(hwnd, pane);
-        }
-
-        private void Attach(IntPtr hwnd)
-        {
-            if (_mode == "off" || Attached(hwnd)) return;
-
-            // Claim the dialog before anything is built for it. Creating a pane pumps the message
-            // queue (WPF window creation and ShowWindow both do), and the dictionaries below are only
-            // written once the pane is finished, so a window event arriving mid-build used to re-enter
-            // here and build a second pane for the same dialog. The second one captured the controls
-            // the first had already shifted as their original positions and shifted them again, which
-            // is the Save As dialog that draws correctly and then jumps sideways with its controls cut
-            // off at both edges.
             _claiming.Add(hwnd);
             try
             {
                 var owner = DialogNavigator.Owner(hwnd);
-                var besideReason = BesideReason(owner);
-                bool forceBeside = besideReason != null;
-
-                // Classic comdlg32 dialogs are laid out by comdlg32 and break if reparented or shifted,
-                // and apps on the beside list skip the inside attempt; both use the beside follower.
-                // Everything else honours the pane mode.
-                var nav = DialogNav(hwnd);
                 ActiveDialog.App = owner;
-
-                var kind = DialogNavigator.Classify(hwnd);
-                if (kind == DialogNavigator.DialogKind.NotReady && _mode != "beside" && !forceBeside)
-                    return; // half-built tree; the sweep looks again in a moment
-
-                if (_mode == "beside" || forceBeside || kind == DialogNavigator.DialogKind.Classic)
+                var beside = BesideReason(owner, kind);
+                if (beside != null)
                 {
-                    // A pane going beside when inside was configured looks identical to no pane at all,
-                    // and the log line names the route.
-                    AttachBeside(hwnd, nav, owner,
-                        _mode == "beside" ? "pane mode is beside" : forceBeside ? besideReason : "classic comdlg32 dialog");
+                    // A beside pane where an inside one was expected looks the same as no pane at all, and
+                    // the log line names the reason.
+                    Log.Info("the " + owner + " dialog " + hwnd.ToString("X") + " gets a beside pane (" + beside + ").");
+                    AttachBeside(hwnd, owner);
+                    return;
                 }
-                else
-                {
-                    var win = new DialogInsidePane(hwnd, nav, owner);
-                    if (win.TryAttach()) { _inside[hwnd] = win; return; }
-                    // Failed marks a dialog too wide for the inside pane. A dialog that is not Failed has
-                    // controls still being built, and the sweep retries it.
-                    bool tooWide = win.Failed;
-                    string why = win.FailReason;
-                    win.Dispose();
-                    if (tooWide) AttachBeside(hwnd, nav, owner, "the dialog " + why);
-                }
+                DialogInsidePane before;
+                _takenOut.TryGetValue(hwnd, out before);
+                var pane = new DialogInsidePane(hwnd, DialogNav(hwnd), owner, before);
+                pane.GaveUp += (why, appFought) => GoBeside(hwnd, owner, why, appFought);
+                _inside[hwnd] = pane;
+                Log.Info("the " + owner + " dialog " + hwnd.ToString("X") + " gets an inside pane.");
             }
             catch (Exception ex) { Log.Error("attach dialog pane", ex); }
             finally { _claiming.Remove(hwnd); }
+        }
+
+        private void AttachBeside(IntPtr hwnd, string owner)
+        {
+            var pane = new FollowerPane(hwnd, DialogNav(hwnd), owner);
+            _beside[hwnd] = pane;
+            PositionBeside(hwnd, pane);
+        }
+
+        // The inside pane cannot stay. An app that kept putting its controls back is remembered, and its next
+        // dialogs open with a beside pane.
+        private void GoBeside(IntPtr hwnd, string owner, string why, bool appFought)
+        {
+            if (!_inside.ContainsKey(hwnd)) return;
+            Detach(hwnd);
+            if (appFought) BesideApps.Add(owner);
+            Log.Event("glitch", "the " + owner + " dialog " + hwnd.ToString("X") + " " + why + ". It has a beside pane now" +
+                (appFought ? ", and later " + owner + " dialogs open with one." : "."));
+            if (NM.IsWindow(hwnd)) AttachBeside(hwnd, owner);
         }
 
         /// <summary>Move keyboard focus into the pane attached to a dialog, if one is.
@@ -326,8 +308,10 @@ namespace QuickPane.Explorer
 
         private void Detach(IntPtr hwnd)
         {
-            if (_beside.TryGetValue(hwnd, out var pane)) { _beside.Remove(hwnd); try { pane.Close(); } catch { } }
-            if (_inside.TryGetValue(hwnd, out var win)) { _inside.Remove(hwnd); try { win.Dispose(); } catch { } }
+            FollowerPane beside;
+            DialogInsidePane inside;
+            if (_beside.TryGetValue(hwnd, out beside)) { _beside.Remove(hwnd); beside.Close(); }
+            if (_inside.TryGetValue(hwnd, out inside)) { _inside.Remove(hwnd); inside.Dispose(); _takenOut[hwnd] = inside; }
             // With no dialog attached the per-app section goes back to listing every app.
             if (_beside.Count == 0 && _inside.Count == 0) ActiveDialog.App = null;
         }
@@ -359,72 +343,18 @@ namespace QuickPane.Explorer
             {
                 NM.EnumWindows((hwnd, l) =>
                 {
-                    if (NM.IsWindowVisible(hwnd) && !Attached(hwnd) && IsFileDialogCached(hwnd))
-                        Attach(hwnd);
+                    if (NM.IsWindowVisible(hwnd) && !_notFileDialogs.Contains(hwnd)) LookAt(hwnd);
                     return true;
                 }, IntPtr.Zero);
             }
 
-            var dead = new List<IntPtr>();
-            foreach (var kv in _beside) if (!NM.IsWindow(kv.Key)) dead.Add(kv.Key);
-            foreach (var kv in _inside) if (!NM.IsWindow(kv.Key)) dead.Add(kv.Key);
-            foreach (var h in dead) Detach(h);
-
-            // Snapshots from here down. Positioning and relayout both drive foreign windows, and a
-            // destroy event arriving mid-pass removes an entry, so iterating the live dictionaries
-            // would throw partway through and abandon the remaining panes.
-            var besideNow = new List<KeyValuePair<IntPtr, FollowerPane>>(_beside);
-            var insideNow = new List<KeyValuePair<IntPtr, DialogInsidePane>>(_inside);
-
-            // Drop cached verdicts for windows that no longer exist, so the map cannot grow without
-            // bound and a recycled HWND value is never trusted with a stale answer.
-            if (_verdicts.Count > 0)
-            {
-                List<IntPtr> gone = null;
-                foreach (var kv in _verdicts)
-                    if (!NM.IsWindow(kv.Key)) (gone ?? (gone = new List<IntPtr>())).Add(kv.Key);
-                if (gone != null) foreach (var h in gone) ForgetWindow(h);
-            }
-
-            foreach (var kv in besideNow) PositionBeside(kv.Key, kv.Value);
-            foreach (var kv in insideNow) kv.Value.Relayout();
-
-            // Hand any dialog that fought the inside shift over to the non-invasive beside follower.
-            List<IntPtr> failed = null;
-            foreach (var kv in insideNow) if (kv.Value.Failed) (failed ?? (failed = new List<IntPtr>())).Add(kv.Key);
-            if (failed != null) foreach (var h in failed) DemoteToBeside(h);
-        }
-
-        // Apps known to run their own dialog layout, which fights the inside shift. Their dialogs skip
-        // the inside attempt entirely so there is never a flash, on top of the learned set above.
-        private static bool IsKnownHostile(string processName)
-        {
-            return !string.IsNullOrEmpty(processName) &&
-                   processName.IndexOf("photoshop", StringComparison.OrdinalIgnoreCase) >= 0;
-        }
-
-        private void DemoteToBeside(IntPtr hwnd)
-        {
-            string reason = null;
-            bool fought = false;
-            if (_inside.TryGetValue(hwnd, out var win))
-            {
-                _inside.Remove(hwnd);
-                reason = win.FailReason;
-                fought = win.AppFought;
-                try { win.Dispose(); } catch { }
-            }
-            // Later dialogs of this app skip the inside attempt: across restarts when the dialog put its
-            // controls back, for this session when only its width changed.
-            var owner = DialogNavigator.Owner(hwnd);
-            bool known = !string.IsNullOrEmpty(owner) && owner != "unknown";
-            if (known && fought) BesideApps.Add(owner);
-            else if (known) _besideThisSession.Add(owner);
-            if (!NM.IsWindow(hwnd) || _beside.ContainsKey(hwnd)) return;
-            AttachBeside(hwnd, DialogNav(hwnd), owner, null);
-            Log.Event("glitch", "the " + owner + " dialog " + hwnd.ToString("X") + " " +
-                (reason ?? "failed the inside layout check") + ". It now has a beside pane, and later " + owner +
-                " dialogs open with one " + (known && fought ? "across restarts." : "for the rest of this session."));
+            // Copies, because an event that comes in during the pass can remove an entry.
+            _notFileDialogs.RemoveWhere(h => !NM.IsWindow(h));
+            foreach (var hwnd in new List<IntPtr>(_takenOut.Keys)) if (!NM.IsWindow(hwnd)) _takenOut.Remove(hwnd);
+            foreach (var hwnd in new List<IntPtr>(_inside.Keys)) if (!NM.IsWindow(hwnd)) Detach(hwnd);
+            foreach (var hwnd in new List<IntPtr>(_beside.Keys)) if (!NM.IsWindow(hwnd)) Detach(hwnd);
+            foreach (var kv in new List<KeyValuePair<IntPtr, FollowerPane>>(_beside)) PositionBeside(kv.Key, kv.Value);
+            foreach (var pane in new List<DialogInsidePane>(_inside.Values)) pane.Check();
         }
 
         private static string DumpChildren(IntPtr root)
@@ -441,10 +371,8 @@ namespace QuickPane.Explorer
 
         private void TeardownAll()
         {
-            foreach (var kv in _beside) { try { kv.Value.Close(); } catch { } }
-            foreach (var kv in _inside) { try { kv.Value.Dispose(); } catch { } }
-            _beside.Clear();
-            _inside.Clear();
+            foreach (var hwnd in new List<IntPtr>(_inside.Keys)) Detach(hwnd);
+            foreach (var hwnd in new List<IntPtr>(_beside.Keys)) Detach(hwnd);
         }
 
         public void Dispose()
@@ -454,7 +382,13 @@ namespace QuickPane.Explorer
             try { _life?.Dispose(); } catch { }
             try { _loc?.Dispose(); } catch { }
             try { _fg?.Dispose(); } catch { }
+            try { _press?.Dispose(); } catch { }
+
+            // The dialogs that are still open get their strips back before the process ends.
+            var open = new List<DialogInsidePane>(_inside.Values);
             TeardownAll();
+            var waited = System.Diagnostics.Stopwatch.StartNew();
+            foreach (var pane in open) pane.WaitForRelease(ExitWaitMs - (int)waited.ElapsedMilliseconds);
         }
     }
 }

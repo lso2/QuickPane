@@ -1,3 +1,8 @@
+// AppShortcuts.cs
+// Purpose: which icon the Start menu shows for each installed program.
+// Reason: Chrome and Chrome Canary share a file name and a first icon, and only their shortcuts name the one each is known by.
+// Defines: AppShortcuts, AppShortcuts.IconRef.
+// Doc: docs/notes/QuickPane/Services/AppShortcuts.cs.md
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -44,6 +49,9 @@ namespace QuickPane.Services
 
         /// <summary>Raised on the UI thread once the Start menu has been read.</summary>
         public static event Action Loaded;
+
+        /// <summary>True once the Start menu has been read.</summary>
+        public static bool IsLoaded { get { lock (Gate) return _map != null; } }
 
         /// <summary>The icon Windows shows for a program, or null when nothing better than the file's own
         /// first icon is known.</summary>

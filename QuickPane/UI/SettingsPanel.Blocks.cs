@@ -1,12 +1,13 @@
 // SettingsPanel.Blocks.cs
 // Purpose: the Settings blocks for hotkeys, backup, pane mode, dock, recent apps, profile tabs and pane sections.
 // Reason: one area of the Settings window per file, each under 30KB.
-// Defines: SettingsPanel (partial): HotkeysBlock, BackupBlock, PaneModeBlock, DockBlock, RecentAppsBlock, SourceRadio, ProfileTabsBlock, SectionsBlock, CommitPath, BuildStepper.
+// Defines: SettingsPanel (partial): HotkeysBlock, BackupBlock, PaneModeBlock, DockBlock, RecentAppsBlock, SourceRadio, ProfileTabsBlock, SectionsBlock, BuildStepper.
 // Doc: docs/notes/QuickPane/UI/SettingsPanel.Blocks.cs.md
 using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Documents;
 using System.Windows.Input;
@@ -55,18 +56,11 @@ namespace QuickPane.UI
             Grid.SetColumn(lbl, 0);
             rowGrid.Children.Add(lbl);
 
-            var box = new TextBox
-            {
-                Text = s.KeyboardNavHotkey,
-                FontSize = 13,
-                Foreground = UiHelpers.AppBrush("TextPrimary"),
-                Background = UiHelpers.AppBrush("FieldBackground"),
-                BorderBrush = UiHelpers.AppBrush("FieldBorder"),
-                BorderThickness = new Thickness(1),
-                Padding = new Thickness(4, 2, 4, 2),
-                Width = 160,
-                HorizontalAlignment = HorizontalAlignment.Left
-            };
+            var box = UiHelpers.FieldBox(s.KeyboardNavHotkey, "Shortcut");
+            box.FontSize = 13;
+            box.Padding = new Thickness(4, 2, 4, 2);
+            box.Width = 160;
+            box.HorizontalAlignment = HorizontalAlignment.Left;
             box.LostFocus += (a, b) =>
             {
                 uint m, v;
@@ -91,7 +85,7 @@ namespace QuickPane.UI
                 HorizontalAlignment = HorizontalAlignment.Left,
                 Margin = new Thickness(0, 4, 0, 0),
                 FontSize = 12,
-                Opacity = 0.75,
+                Opacity = UiHelpers.Faded(0.75),
                 Foreground = UiHelpers.AppBrush("TextSecondary")
             });
 
@@ -186,7 +180,7 @@ namespace QuickPane.UI
                 HorizontalAlignment = HorizontalAlignment.Left,
                 Margin = new Thickness(0, 6, 0, 0),
                 FontSize = 12,
-                Opacity = 0.75,
+                Opacity = UiHelpers.Faded(0.75),
                 Foreground = UiHelpers.AppBrush("TextSecondary")
             });
             return sp;
@@ -266,51 +260,55 @@ namespace QuickPane.UI
             _settings.Save();
         }
 
-        private void CommitPath(string value)
-        {
-            if (string.IsNullOrWhiteSpace(value)) return;
-            if (value == _settings.Current.GroupsPath) return;
-            _settings.Current.GroupsPath = value.Trim();
-            _settings.Save();
-        }
-
-        private FrameworkElement BuildStepper(int value, int min, int max, int step, Action<int> onChange)
+        /// <summary>A number with a minus and a plus button. It can be typed as well: pressing Enter or leaving the
+        /// box takes the typed number, limited to the range.</summary>
+        private FrameworkElement BuildStepper(string name, int value, int min, int max, int step, Action<int> onChange)
         {
             int current = Math.Max(min, Math.Min(max, value));
-            var grid = new Grid { Margin = new Thickness(0, 0, 0, 6), HorizontalAlignment = HorizontalAlignment.Left };
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            var box = UiHelpers.FieldBox(current.ToString(), name);
+            box.Width = 48;
+            box.Margin = new Thickness(4, 0, 4, 0);
+            box.TextAlignment = TextAlignment.Center;
+            box.ToolTip = min + " to " + max;
 
-            var valueText = new TextBlock
+            Action<int> set = number =>
             {
-                Text = current.ToString(),
-                MinWidth = 44,
-                TextAlignment = TextAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center,
-                FontSize = 12,
-                Foreground = UiHelpers.AppBrush("TextPrimary")
+                number = Math.Max(min, Math.Min(max, number));
+                box.Text = number.ToString();
+                if (number == current) return;
+                current = number;
+                onChange(current);
+            };
+            // Text that is not a number goes back to the last one.
+            Action takeTyped = () =>
+            {
+                int typed;
+                set(int.TryParse(box.Text, out typed) ? typed : current);
+            };
+            box.PreviewTextInput += (a, b) => b.Handled = !b.Text.All(char.IsDigit);
+            box.LostKeyboardFocus += (a, b) => takeTyped();
+            box.PreviewKeyDown += (a, b) =>
+            {
+                if (b.Key == Key.Enter) { takeTyped(); box.SelectAll(); }
+                else if (b.Key == Key.Escape) { box.Text = current.ToString(); box.SelectAll(); }
+                else if (b.Key == Key.Up) set(current + step);
+                else if (b.Key == Key.Down) set(current - step);
+                else return;
+                b.Handled = true;
             };
 
             var minus = TextButton("−"); // minus sign
             var plus = TextButton("+");
+            AutomationProperties.SetName(minus, name + ": less");
+            AutomationProperties.SetName(plus, name + ": more");
+            minus.Click += (a, b) => set(current - step);
+            plus.Click += (a, b) => set(current + step);
 
-            minus.Click += (a, b) =>
-            {
-                current = Math.Max(min, current - step);
-                valueText.Text = current.ToString();
-                onChange(current);
-            };
-            plus.Click += (a, b) =>
-            {
-                current = Math.Min(max, current + step);
-                valueText.Text = current.ToString();
-                onChange(current);
-            };
-
-            Grid.SetColumn(minus, 0); Grid.SetColumn(valueText, 1); Grid.SetColumn(plus, 2);
-            grid.Children.Add(minus); grid.Children.Add(valueText); grid.Children.Add(plus);
-            return grid;
+            var row = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 6) };
+            row.Children.Add(minus);
+            row.Children.Add(box);
+            row.Children.Add(plus);
+            return row;
         }
     }
 }

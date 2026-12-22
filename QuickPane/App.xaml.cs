@@ -19,15 +19,21 @@ namespace QuickPane
     /// <summary>
     /// Application entry point and process-wide service host.
     ///
-    /// Two run modes:
-    ///   normal      -> system tray app that watches Explorer windows and embeds a sidebar in each.
-    ///   --pin PATH  -> short-lived popup that pins PATH into a chosen group, then exits.
+    /// Run modes:
+    ///   normal       -> system tray app that watches Explorer windows and embeds a sidebar in each.
+    ///   --pin PATH   -> short-lived popup that pins PATH into a chosen group, then exits.
+    ///   --exit       -> asks the running tray app to shut down (ShutdownSignal).
+    ///   --watchdog N -> waits for process N and restarts the app after a crash (Watchdog).
+    ///   --after N    -> the normal mode, started once process N has ended (a restart from the tray menu).
     /// The running tray instance notices the new .lnk through GroupStore's FileSystemWatcher,
     /// so a pin made from the context menu shows up in every open sidebar within a few hundred ms.
     /// </summary>
     public partial class App : Application
     {
         private const string PinVerb = "--pin";
+        private const string AfterVerb = "--after";
+        private const int RestartWaitMs = 30000;
+        private const int FinishMs = 2000;
 
         private Mutex _mutex;
         private bool _ownsMutex;
@@ -101,6 +107,9 @@ namespace QuickPane
                     return;
                 }
 
+                if (e.Args.Length >= 2 && string.Equals(e.Args[0], AfterVerb, StringComparison.OrdinalIgnoreCase))
+                    WaitForExit(e.Args[1]);
+
                 if (!ClaimSingleInstance())
                 {
                     Log.Info("Another QuickPane instance is already running. Exiting.");
@@ -119,6 +128,18 @@ namespace QuickPane
                 Log.Event("crash", "startup failed, so the app is exiting", ex);
                 Shutdown();
             }
+        }
+
+        // The copy that started this one still holds the single-instance lock until it has closed its panes.
+        private static void WaitForExit(string pidArg)
+        {
+            int pid;
+            if (!int.TryParse(pidArg, out pid)) return;
+            try
+            {
+                using (var old = System.Diagnostics.Process.GetProcessById(pid)) old.WaitForExit(RestartWaitMs);
+            }
+            catch (ArgumentException) { } // it has already ended
         }
 
         // ---- Exit mode (used by the installer and the uninstaller) -----------
@@ -152,11 +173,11 @@ namespace QuickPane
             Settings.Load();
 
             Theme = new ThemeService();
-            Theme.Start();           // reads registry, installs the first theme dictionary
-            Theme.Apply();
+            Theme.Start();           // follows changes from here on
+            Theme.Apply();           // loads the first theme file
 
             Groups = new GroupStore(Settings);
-            Groups.Start();          // initial scan + FileSystemWatcher on the groups folder
+            Groups.Start();          // the first scan runs in the background. The panes follow GroupsChanged.
 
             // If the groups path or mode changes in settings, react. Reload groups only when the
             // groups folder actually changed: reloading on every save also ran on width release and
@@ -182,24 +203,31 @@ namespace QuickPane
                 }));
             };
 
+            // Every service a pane reads exists before the first pane does.
             Recents = new RecentFoldersService(Settings);
             Recents.Start();
+            RecentApps = new RecentAppsService();
+            AppDefaults = new AppDefaultsService();
+            Drives = new DriveService();
+            Drives.RefreshAsync();
+            ShellChanges.DrivesChanged += Drives.RefreshAsync;
+            ShellChanges.DrivesChanged += Groups.LookAgain;   // the groups folder can be on the drive that was added
+            ShellChanges.Start();
 
             _recentTracker = new RecentTracker();
             _recentTracker.Start();   // records the folder of whichever Explorer window is browsed
 
             _dialogPanes = new DialogPaneWatcher();
-            _dialogPanes.Start();     // adds a pane beside file Open/Save dialogs, in every pane mode
-
-            Drives = new DriveService();
-            RecentApps = new RecentAppsService();
-            AppDefaults = new AppDefaultsService();
+            _dialogPanes.Start();     // adds a pane to file Open/Save dialogs, following the pane mode
 
             _hotkeys = new HotkeyService();
             _hotkeys.Pressed += FocusPaneFromHotkey;
             ApplyHotkeys();
 
             CreateTrayIcon();
+            if (Settings.UnreadableCopy != null)
+                _tray.ShowBalloonTip(20000, "QuickPane started with default settings",
+                    "settings.json could not be read. It is kept as " + Settings.UnreadableCopy, WinForms.ToolTipIcon.Warning);
 
             ApplyHosts();            // starts the in-window pane and/or the desktop dock per settings
 
@@ -310,7 +338,7 @@ namespace QuickPane
             toolsMenu.DropDownItems.Add("Create desktop shortcut", null, (s, a) => CreateDesktopShortcut());
             toolsMenu.DropDownItems.Add("Restart QuickPane", null, (s, a) => Dispatcher.Invoke(RestartSelf));
             toolsMenu.DropDownItems.Add("Clear the dialog beside list", null,
-                (s, a) => Dispatcher.Invoke(() => DialogPaneWatcher.ClearBesideList()));
+                (s, a) => Dispatcher.Invoke(() => BesideApps.Clear()));
             menu.Items.Add(toolsMenu);
 
             menu.Items.Add(new WinForms.ToolStripSeparator());
@@ -347,8 +375,9 @@ namespace QuickPane
                 "QuickPane");
         }
 
-        /// <summary>Relaunch and exit. The heartbeat is stamped clean first so the watchdog treats this
-        /// as an orderly exit and does not add a restart of its own on top of this one.</summary>
+        /// <summary>Relaunch and exit. The new copy waits for this one to end. The heartbeat is stamped clean
+        /// first so the watchdog treats this as an orderly exit and does not add a restart of its own on top
+        /// of this one.</summary>
         private void RestartSelf()
         {
             try
@@ -360,7 +389,7 @@ namespace QuickPane
                 System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
                 {
                     FileName = exe,
-                    Arguments = "",
+                    Arguments = AfterVerb + " " + System.Diagnostics.Process.GetCurrentProcess().Id,
                     UseShellExecute = false,
                     CreateNoWindow = true
                 });
@@ -398,7 +427,7 @@ namespace QuickPane
             }
 
             var panel = new SettingsPanel();
-            panel.Bind(Settings, Groups);
+            panel.Bind(Settings);
             panel.CloseRequested += (s, a) => _settingsWindow?.Close();
 
             _settingsWindow = new Window
@@ -413,7 +442,7 @@ namespace QuickPane
                 ShowInTaskbar = true,
                 Content = panel
             };
-            _settingsWindow.Closed += (s, a) => _settingsWindow = null;
+            _settingsWindow.Closed += (s, a) => { panel.Release(); _settingsWindow = null; };
             Theme.AttachWindow(_settingsWindow);
             _settingsWindow.Show();
             _settingsWindow.Activate();
@@ -427,18 +456,31 @@ namespace QuickPane
             {
                 var settings = new SettingsStore();
                 settings.Load();
-                var groups = new GroupStore(settings);
-                groups.ScanOnce();   // no watcher needed for a one-shot popup
+                Theme = new ThemeService();
+                Theme.Apply();
 
-                var picker = new GroupPickerWindow(groups, targetPath);
-                picker.Closed += (s, a) => Shutdown();
-                picker.ShowNearCursor();
+                var groups = new GroupStore(settings);
+                GroupPickerWindow picker = null;
+                groups.GroupsChanged += () =>
+                {
+                    try
+                    {
+                        if (picker != null) { picker.ShowGroups(); return; }
+                        picker = new GroupPickerWindow(groups, targetPath);
+                        picker.Closed += (s, a) => Shutdown();
+                        picker.ShowNearCursor();
+                    }
+                    catch (Exception ex) { EndPinMode(targetPath, ex); }
+                };
+                groups.ReadOnce();
             }
-            catch (Exception ex)
-            {
-                Log.Error("Pin mode failed for '" + targetPath + "'", ex);
-                Shutdown();
-            }
+            catch (Exception ex) { EndPinMode(targetPath, ex); }
+        }
+
+        private void EndPinMode(string targetPath, Exception why)
+        {
+            Log.Error("Pin mode failed for '" + targetPath + "'", why);
+            Shutdown();
         }
 
         // ---- Teardown --------------------------------------------------------
@@ -460,9 +502,18 @@ namespace QuickPane
             try { _watcher?.Dispose(); } catch (Exception ex) { Log.Error("watcher dispose", ex); }
             try { _follower?.Dispose(); } catch (Exception ex) { Log.Error("follower dispose", ex); }
             try { _appbar?.Dispose(); } catch (Exception ex) { Log.Error("appbar dispose", ex); }
+            try { ShellChanges.Stop(); } catch (Exception ex) { Log.Error("shell changes stop", ex); }
             try { Recents?.Dispose(); } catch (Exception ex) { Log.Error("recents dispose", ex); }
             try { Groups?.Dispose(); } catch (Exception ex) { Log.Error("groups dispose", ex); }
             try { Theme?.Dispose(); } catch (Exception ex) { Log.Error("theme dispose", ex); }
+
+            // Edits and saves asked for just before the exit.
+            if (Settings != null)
+            {
+                WorkQueue.Finish(FinishMs);
+                Settings.Flush();
+                UiState.Flush();
+            }
 
             if (_tray != null)
             {
@@ -477,6 +528,7 @@ namespace QuickPane
             }
 
             base.OnExit(e);
+            Log.Flush();
         }
     }
 }

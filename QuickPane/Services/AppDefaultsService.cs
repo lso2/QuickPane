@@ -1,3 +1,8 @@
+// AppDefaultsService.cs
+// Purpose: the starting folder a person chose for each app's Save and Open dialogs.
+// Reason: the choice belongs to the app and stays put, whatever folder Windows remembered last.
+// Defines: AppDefaultsService.
+// Doc: docs/notes/QuickPane/Services/AppDefaultsService.cs.md
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -46,8 +51,8 @@ namespace QuickPane.Services
         public void Set(string app, string folder)
         {
             if (string.IsNullOrWhiteSpace(app) || string.IsNullOrWhiteSpace(folder)) return;
-            lock (_gate) _map[app] = folder.TrimEnd('\\');
-            Save();
+            lock (_gate) _map[app] = PathStatus.WithoutTrailingSlash(folder);
+            WorkQueue.Post(Save);
             var h = Changed; if (h != null) h();
         }
 
@@ -55,7 +60,7 @@ namespace QuickPane.Services
         {
             if (string.IsNullOrWhiteSpace(app)) return;
             lock (_gate) { if (!_map.Remove(app)) return; }
-            Save();
+            WorkQueue.Post(Save);
             var h = Changed; if (h != null) h();
         }
 
@@ -79,8 +84,7 @@ namespace QuickPane.Services
             {
                 List<KeyValuePair<string, string>> snapshot;
                 lock (_gate) snapshot = _map.ToList();
-                Directory.CreateDirectory(Path.GetDirectoryName(_file));
-                File.WriteAllLines(_file, snapshot.Select(kv => kv.Key + "|" + kv.Value));
+                TextFile.Replace(_file, snapshot.Select(kv => kv.Key + "|" + kv.Value));
             }
             catch (Exception ex) { Log.Error("app defaults save", ex); }
         }

@@ -25,11 +25,7 @@ namespace QuickPane.UI
         // ---- profile columns ----
         // With a card slightly lighter than the panel background, even an empty column is visible as a card.
         // A non-null background is also required for the card to be a valid drag-drop target.
-        private static Brush CardBrush()
-        {
-            bool dark = App.Theme != null && App.Theme.IsDark;
-            return new SolidColorBrush(dark ? Color.FromRgb(0x2D, 0x2D, 0x2D) : Color.FromRgb(0xFF, 0xFF, 0xFF));
-        }
+        private static Brush CardBrush() { return UiHelpers.AppBrush("CardBackground"); }
 
         private static bool IsInside(DependencyObject node, DependencyObject ancestor)
         {
@@ -135,7 +131,7 @@ namespace QuickPane.UI
             if (s.Profiles.Count > 1)
             {
                 var rem = TextButton("✕");
-                rem.ToolTip = "Remove profile";
+                UiHelpers.NameButton(rem, "Remove profile");
                 rem.Click += (a, b) =>
                 {
                     var r = WinForms.MessageBox.Show("Remove profile \"" + p.Name + "\"? Its groups folder is left on disk.",
@@ -152,8 +148,17 @@ namespace QuickPane.UI
             // in the list. With a drop handler on each row marking the drag events handled, the panel's
             // DragOver handler would not run during a drag.
             groupRows = new StackPanel { AllowDrop = true };
-            foreach (var grp in GroupStore.ListGroups(root))
-                groupRows.Children.Add(BuildProfileGroupRow(index, grp.Item1, grp.Item2));
+            App.Groups.ListGroups(root, groups =>
+            {
+                if (groups != null)
+                {
+                    foreach (var grp in groups) groupRows.Children.Add(BuildProfileGroupRow(grp.Item1, grp.Item2));
+                    return;
+                }
+                var unread = UiHelpers.MakeHint(root + " cannot be read.");
+                unread.Margin = new Thickness(0, 2, 0, 4);
+                groupRows.Children.Add(unread);
+            });
             groupRows.DragOver += (a, b) =>
             {
                 if (!b.Data.GetDataPresent(ProfileGroupFormat)) { b.Effects = DragDropEffects.None; return; }
@@ -174,8 +179,7 @@ namespace QuickPane.UI
             {
                 var v = TextPrompt.Ask("New group name", "");
                 if (string.IsNullOrWhiteSpace(v)) return;
-                GroupStore.CreateGroupFolder(root, v);
-                ReloadIfActive(index);
+                App.Groups.CreateGroupIn(root, v);
                 BuildUI();
             };
             sp.Children.Add(add);
@@ -183,9 +187,9 @@ namespace QuickPane.UI
             sp.Children.Add(ProfileFieldLabel("Groups folder"));
             sp.Children.Add(BuildProfileFolderRow(index, p));
             sp.Children.Add(ProfileFieldLabel("Recents count"));
-            sp.Children.Add(BuildStepper(p.RecentsMaxCount, 5, 50, 1, v => SetProfileRecents(index, v)));
+            sp.Children.Add(BuildStepper("Recents count", p.RecentsMaxCount, 5, 50, 1, v => SetProfileRecents(index, v)));
             sp.Children.Add(ProfileFieldLabel("Sidebar width (px)"));
-            sp.Children.Add(BuildStepper(p.SidebarWidthPx, 160, 400, 10, v => SetProfileWidth(index, v)));
+            sp.Children.Add(BuildStepper("Sidebar width", p.SidebarWidthPx, 160, 400, 10, v => SetProfileWidth(index, v)));
 
             border.Child = sp;
             return border;
@@ -193,7 +197,7 @@ namespace QuickPane.UI
 
         private FrameworkElement _draggedGroupRow;
 
-        private FrameworkElement BuildProfileGroupRow(int profileIndex, string folder, string name)
+        private FrameworkElement BuildProfileGroupRow(string folder, string name)
         {
             var grid = new Grid { Margin = new Thickness(0, 2, 0, 2), Background = Brushes.Transparent };
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -217,14 +221,13 @@ namespace QuickPane.UI
             Grid.SetColumn(label, 1); grid.Children.Add(label);
 
             var del = TextButton("✕");
-            del.ToolTip = "Delete group";
+            UiHelpers.NameButton(del, "Delete group");
             del.Click += (a, b) =>
             {
                 var r = WinForms.MessageBox.Show("Delete group \"" + name + "\"?",
                     "QuickPane", WinForms.MessageBoxButtons.YesNo, WinForms.MessageBoxIcon.Warning);
                 if (r != WinForms.DialogResult.Yes) return;
-                GroupStore.DeleteGroupFolder(folder);
-                ReloadIfActive(profileIndex);
+                App.Groups.DeleteGroupFolder(folder);
                 BuildUI();
             };
             Grid.SetColumn(del, 2); grid.Children.Add(del);
@@ -275,7 +278,7 @@ namespace QuickPane.UI
             if (!copy && string.Equals(srcRoot, (destRoot ?? "").TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
             {
                 ApplyGap();                                   // the dragged row is moved to the spacer's position
-                CommitGroupOrder(rows, root, profileIndex);
+                CommitGroupOrder(rows, root);
             }
             else
             {
@@ -284,7 +287,7 @@ namespace QuickPane.UI
         }
 
         /// <summary>Save the on-screen order of the rows to their group folders.</summary>
-        private void CommitGroupOrder(StackPanel rows, string root, int profileIndex)
+        private void CommitGroupOrder(StackPanel rows, string root)
         {
             if (rows == null) return;
             var ordered = new List<string>();
@@ -297,8 +300,7 @@ namespace QuickPane.UI
             if (ordered.Count == 0) return;
             Log.Info("group order in \"" + root + "\" is now " +
                      string.Join(", ", ordered.Select(System.IO.Path.GetFileName)) + ".");
-            GroupStore.ReorderGroupFolders(root, ordered);
-            ReloadIfActive(profileIndex);
+            App.Groups.OrderGroups(root, ordered);
             BuildUI();
         }
 
@@ -317,10 +319,8 @@ namespace QuickPane.UI
             if (string.Equals(srcRoot, destRoot.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase) && !copy)
                 return; // same profile, plain move is a no-op here
 
-            if (copy) GroupStore.CopyGroupFolder(srcFolder, destRoot);
-            else GroupStore.MoveGroupFolder(srcFolder, destRoot);
-
-            try { if (App.Groups != null) App.Groups.Reload(); } catch (Exception ex) { Log.Error("reload after profile drop", ex); }
+            if (copy) App.Groups.CopyGroupTo(srcFolder, destRoot);
+            else App.Groups.MoveGroupTo(srcFolder, destRoot);
             BuildUI();
         }
 
@@ -354,11 +354,12 @@ namespace QuickPane.UI
             var row = new Grid { Margin = new Thickness(0, 0, 0, 4) };
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            var box = new TextBox { Text = p.GroupsPath, FontSize = 11, VerticalContentAlignment = VerticalAlignment.Center };
+            var box = UiHelpers.FieldBox(p.GroupsPath, "Groups folder");
             box.LostKeyboardFocus += (a, b) => SetProfileFolder(index, box.Text);
             box.KeyDown += (a, b) => { if (b.Key == Key.Enter) SetProfileFolder(index, box.Text); };
             Grid.SetColumn(box, 0); row.Children.Add(box);
             var browse = TextButton("...");
+            UiHelpers.NameButton(browse, "Browse for the groups folder");
             browse.Margin = new Thickness(4, 0, 0, 0);
             browse.Click += (a, b) =>
             {
@@ -384,10 +385,11 @@ namespace QuickPane.UI
         private void SetProfileFolder(int index, string value)
         {
             var s = _settings.Current;
-            if (index < 0 || index >= s.Profiles.Count || string.IsNullOrWhiteSpace(value)) return;
-            if (string.Equals(s.Profiles[index].GroupsPath, value.Trim(), StringComparison.OrdinalIgnoreCase)) return;
-            s.Profiles[index].GroupsPath = value.Trim();
-            if (index == s.ActiveProfileIndex) s.GroupsPath = value.Trim();
+            value = value.Trim().Trim('"'); // Explorer's "Copy as path" puts quotes around a path
+            if (index < 0 || index >= s.Profiles.Count || value.Length == 0) return;
+            if (string.Equals(s.Profiles[index].GroupsPath, value, StringComparison.OrdinalIgnoreCase)) return;
+            s.Profiles[index].GroupsPath = value;
+            if (index == s.ActiveProfileIndex) s.GroupsPath = value;
             _settings.Save();
             BuildUI();
         }
@@ -408,12 +410,6 @@ namespace QuickPane.UI
             s.Profiles[index].SidebarWidthPx = v;
             if (index == s.ActiveProfileIndex) s.SidebarWidthPx = v;
             _settings.Save();
-        }
-
-        private void ReloadIfActive(int profileIndex)
-        {
-            if (profileIndex == _settings.Current.ActiveProfileIndex && App.Groups != null)
-                try { App.Groups.Reload(); } catch (Exception ex) { Log.Error("reload active groups", ex); }
         }
     }
 }

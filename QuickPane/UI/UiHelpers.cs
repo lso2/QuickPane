@@ -1,24 +1,20 @@
 // UiHelpers.cs
-// Purpose: shared builders for the pane: section separators, headers, inline edit boxes and the expand/collapse animation.
+// Purpose: shared builders: theme colors, separators, hints, text boxes, headers, right-click menus made on opening, and the expand/collapse animation.
 // Reason: SidebarControl.xaml.cs passed 30KB with this second class in it.
 // Defines: UiHelpers.
 // Doc: docs/notes/QuickPane/UI/UiHelpers.cs.md
 using System;
-using System.Diagnostics;
-using System.Linq;
+using System.Collections.Generic;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
-using System.Windows.Controls.Primitives;
-using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
-using QuickPane.Models;
-using QuickPane.Services;
-using NM = QuickPane.Interop.NativeMethods;
+using System.Windows.Threading;
 
 namespace QuickPane.UI
 {
-    /// <summary>Shared UI helpers: section separators, headers, inline rename, theme brushes and the
+    /// <summary>Shared UI helpers: theme brushes, section separators, text boxes, headers, menus and the
     /// expand/collapse animation.</summary>
     internal static class UiHelpers
     {
@@ -39,10 +35,66 @@ namespace QuickPane.UI
             };
         }
 
+        /// <summary>A line of small text where rows would be, in line with the section's name.</summary>
+        public static TextBlock MakeHint(string text)
+        {
+            return new TextBlock
+            {
+                Text = text,
+                FontSize = 11,
+                Opacity = Faded(0.6),
+                Margin = new Thickness(30, 2, 8, 4),
+                TextWrapping = TextWrapping.Wrap,
+                Foreground = AppBrush("TextSecondary")
+            };
+        }
+
         public static Brush AppBrush(string key)
         {
             var b = Application.Current != null ? Application.Current.TryFindResource(key) as Brush : null;
             return b ?? Brushes.Gray;
+        }
+
+        /// <summary>The solid color under a pane, for the parts of its window that Windows fills.</summary>
+        public static Color PaneColor
+        {
+            get
+            {
+                var b = AppBrush("PaneBase") as SolidColorBrush;
+                return b == null ? Colors.Gray : b.Color;
+            }
+        }
+
+        /// <summary>How strongly secondary text is drawn. A contrast theme has no faint text.</summary>
+        public static double Faded(double opacity)
+        {
+            var quiet = Application.Current != null ? Application.Current.TryFindResource("QuietOpacity") as double? : null;
+            return quiet == 1 ? 1 : opacity;
+        }
+
+        /// <summary>A text box in the colors of the theme. A screen reader says its name.</summary>
+        public static TextBox FieldBox(string text, string name)
+        {
+            var box = new TextBox
+            {
+                Text = text,
+                FontSize = 12,
+                Padding = new Thickness(2, 1, 2, 1),
+                VerticalContentAlignment = VerticalAlignment.Center,
+                Foreground = AppBrush("TextPrimary"),
+                CaretBrush = AppBrush("TextPrimary"),
+                Background = AppBrush("FieldBackground"),
+                BorderBrush = AppBrush("FieldBorder")
+            };
+            AutomationProperties.SetName(box, name);
+            return box;
+        }
+
+        /// <summary>Name a button that shows only a symbol. The name is its tooltip, and what a screen reader says.</summary>
+        public static void NameButton(Button button, string name)
+        {
+            button.ToolTip = name;
+            AutomationProperties.SetName(button, name);
         }
 
         /// <summary>
@@ -98,7 +150,7 @@ namespace QuickPane.UI
 
             // Clicking once toggles after a 220 ms timer. Double-clicking stops that timer and renames, with
             // no toggle from the first click.
-            var dcTimer = new System.Windows.Threading.DispatcherTimer
+            var dcTimer = new DispatcherTimer(DispatcherPriority.Normal)
             { Interval = TimeSpan.FromMilliseconds(220) };
             dcTimer.Tick += (s, e) => { dcTimer.Stop(); if (toggleClicked != null) toggleClicked(); };
 
@@ -111,48 +163,60 @@ namespace QuickPane.UI
                     onDoubleClick();
                 }
             };
-            grid.MouseLeftButtonUp += (s, e) =>
+            OnClick(grid, () =>
             {
                 if (onDoubleClick == null) { if (toggleClicked != null) toggleClicked(); return; }
                 if (!dcTimer.IsEnabled) dcTimer.Start();
-            };
+            });
             return grid;
         }
 
-        /// <summary>Swap an element for a TextBox to rename it in place. Enter commits, Escape cancels.</summary>
-        public static void InlineRename(Panel parent, UIElement target, string initial, Action<string> onCommit, Action onCancel)
+        /// <summary>Run an action when an element is clicked. The press has to start on it. Clicking an element
+        /// to close an open menu, and the end of a double click, release the button there with no press
+        /// before it.</summary>
+        public static void OnClick(FrameworkElement element, Action action)
         {
-            int idx = parent.Children.IndexOf(target);
-            if (idx < 0) return;
-
-            var tb = new TextBox
+            bool pressed = false;
+            element.MouseLeftButtonDown += (s, e) => pressed = true;
+            element.MouseLeave += (s, e) => pressed = false;
+            element.MouseLeftButtonUp += (s, e) =>
             {
-                Text = initial ?? string.Empty,
-                FontSize = 12,
-                Margin = new Thickness(8, 2, 8, 2)
+                if (!pressed) return;
+                pressed = false;
+                action();
             };
-            bool finished = false;
+        }
 
-            Action cancel = () => { if (finished) return; finished = true; onCancel(); };
-            Action commit = () =>
+        /// <summary>Give an element a right-click menu that is filled when it opens. A pane has about 100
+        /// rows, and filling every row's menu took most of the time a pane needed to appear.</summary>
+        public static void MenuOnOpen(FrameworkElement owner, Action<ContextMenu> fill)
+        {
+            var menu = new ContextMenu();
+            owner.ContextMenu = menu;
+            owner.ContextMenuOpening += (s, e) =>
             {
-                if (finished) return;
-                finished = true;
-                var v = tb.Text;
-                onCommit(v);
+                if (!ReferenceEquals(owner.ContextMenu, menu)) return; // a later call gave the element another menu
+                menu.Items.Clear();
+                fill(menu);
             };
+        }
 
-            tb.KeyDown += (s, e) =>
+        /// <summary>Make a panel hold exactly these elements in this order. An element that stays is not taken
+        /// out and put back, and it keeps its scroll position, hover and open subtree.</summary>
+        public static void SetChildren(Panel panel, IList<UIElement> wanted)
+        {
+            var children = panel.Children;
+            var stay = new HashSet<UIElement>(wanted);
+            for (int i = children.Count - 1; i >= 0; i--)
+                if (!stay.Contains(children[i])) children.RemoveAt(i);
+
+            for (int i = 0; i < wanted.Count; i++)
             {
-                if (e.Key == System.Windows.Input.Key.Enter) { e.Handled = true; commit(); }
-                else if (e.Key == System.Windows.Input.Key.Escape) { e.Handled = true; cancel(); }
-            };
-            tb.LostKeyboardFocus += (s, e) => cancel();
-
-            parent.Children.Remove(target);
-            parent.Children.Insert(idx, tb);
-            tb.Focus();
-            tb.SelectAll();
+                if (i < children.Count && ReferenceEquals(children[i], wanted[i])) continue;
+                int at = children.IndexOf(wanted[i]);
+                if (at >= 0) children.RemoveAt(at);
+                children.Insert(i, wanted[i]);
+            }
         }
 
         /// <summary>Animate a panel open/closed via MaxHeight, and rotate the matching chevron.</summary>

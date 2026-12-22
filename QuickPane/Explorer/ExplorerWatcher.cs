@@ -6,8 +6,6 @@
 // Doc: docs/notes/QuickPane/Explorer/ExplorerWatcher.cs.md
 using System;
 using System.Collections.Generic;
-using System.Threading;
-using System.Windows.Interop;
 using System.Windows.Threading;
 using QuickPane.Interop;
 using QuickPane.Services;
@@ -22,33 +20,19 @@ namespace QuickPane.Explorer
     /// </summary>
     internal sealed class ExplorerWatcher : IDisposable
     {
-        /// <summary>Raised when Windows reports a device arrival/removal, so drive lists refresh.</summary>
-        public static event Action DrivesChanged;
-
-        private const uint WM_DEVICECHANGE = 0x0219;
-
         private readonly Dictionary<IntPtr, ExplorerWindow> _windows = new Dictionary<IntPtr, ExplorerWindow>();
         private readonly Dictionary<IntPtr, int> _pending = new Dictionary<IntPtr, int>();
 
         private WinEventHook _lifecycleHook;   // CREATE / DESTROY / SHOW
         private WinEventHook _locationHook;     // LOCATIONCHANGE
         private WinEventHook _foregroundHook;   // SYSTEM_FOREGROUND
+        private WinEventHook _dragHook;         // SYSTEM_MOVESIZESTART / MOVESIZEEND
         private DispatcherTimer _retryTimer;
         private DispatcherTimer _sweepTimer;
-        private HwndSource _deviceSink;
 
-        // A snapshot of attached windows for the background enforcer to iterate without touching the
-        // UI-thread dictionary or any WPF object.
-        private readonly object _snapLock = new object();
-        private readonly List<ExplorerWindow> _attached = new List<ExplorerWindow>();
-        private Thread _enforcer;
-        private volatile bool _stopEnforcer;
-        // EnforceFast runs only in short bursts, triggered when a window first shows or is activated,
-        // because those are the only moments Explorer resets its content to full width on its own. There
-        // is no constant poll, so a resize is held purely by OnLocationEvent with nothing fighting it.
-        private volatile int _burstUntilTick;
-        private readonly System.Threading.AutoResetEvent _burstSignal = new System.Threading.AutoResetEvent(false);
-        private void Burst(int ms = 250) { _burstUntilTick = Environment.TickCount + ms; _burstSignal.Set(); }
+        private bool _attaching;
+
+        private const int ExitWaitMs = 1000;
 
         public void Start()
         {
@@ -66,57 +50,22 @@ namespace QuickPane.Explorer
             _foregroundHook.Event += OnForegroundEvent;
             _foregroundHook.Install();
 
-            _retryTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(120) };
-            _retryTimer.Tick += OnRetryTick;
+            _dragHook = new WinEventHook(NM.EVENT_SYSTEM_MOVESIZESTART, NM.EVENT_SYSTEM_MOVESIZEEND);
+            _dragHook.Event += OnDragEvent;
+            _dragHook.Install();
+
+            // Normal priority. A timer of the default priority waits for as long as the mouse keeps moving.
+            _retryTimer = new DispatcherTimer(DispatcherPriority.Normal) { Interval = TimeSpan.FromMilliseconds(120) };
+            _retryTimer.Tick += (s, e) => AttachPending();
 
             // Safety net: events can be missed, so sweep open Explorer windows once a second.
-            _sweepTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1000) };
+            _sweepTimer = new DispatcherTimer(DispatcherPriority.Render) { Interval = TimeSpan.FromMilliseconds(1000) };
             _sweepTimer.Tick += (s, e) => Rescan();
             _sweepTimer.Start();
 
-            CreateDeviceSink();
             Rescan();
 
-            // Background enforcer: holds every attached window's content pane in place faster than the
-            // screen refreshes, so Explorer's reset on activation is corrected before it is ever shown.
-            _enforcer = new Thread(EnforceLoop) { IsBackground = true, Name = "QuickPaneEnforcer", Priority = ThreadPriority.AboveNormal };
-            _enforcer.Start();
-
             Log.Info("ExplorerWatcher started. lifecycleHook=" + (_lifecycleHook != null) + " locationHook=" + (_locationHook != null));
-        }
-
-        private void EnforceLoop()
-        {
-            var buffer = new List<ExplorerWindow>(8);
-            while (!_stopEnforcer)
-            {
-                // Spin fast only inside a burst (a window just shown or activated). Outside a burst, and
-                // throughout a resize, the split is held event-driven from OnLocationEvent, so there is no
-                // perpetual cross-process poll to fight Explorer and make the drag lag.
-                if (Environment.TickCount - _burstUntilTick < 0)
-                {
-                    buffer.Clear();
-                    lock (_snapLock) buffer.AddRange(_attached);
-                    for (int i = 0; i < buffer.Count; i++)
-                    {
-                        try { buffer[i].EnforceFast(); } catch { }
-                    }
-                    Thread.Sleep(4); // ~250 Hz, but only for the brief burst
-                }
-                else
-                {
-                    _burstSignal.WaitOne(1000); // block with zero CPU until the next burst, 1s safety wake
-                }
-            }
-        }
-
-        private void TrackAttached(ExplorerWindow win, bool add)
-        {
-            lock (_snapLock)
-            {
-                if (add) { if (!_attached.Contains(win)) _attached.Add(win); }
-                else _attached.Remove(win);
-            }
         }
 
         // ---- window lifecycle ------------------------------------------------
@@ -130,7 +79,6 @@ namespace QuickPane.Explorer
                 if (_windows.TryGetValue(hwnd, out var win))
                 {
                     _windows.Remove(hwnd);
-                    TrackAttached(win, false);
                     win.Dispose();
                     Log.Info("Explorer window closed " + hwnd.ToString("X"));
                 }
@@ -140,20 +88,28 @@ namespace QuickPane.Explorer
 
             // CREATE or SHOW
             // A new Windows 11 tab in a window already held. Explorer creates and activates a new tab at
-            // full width. The layout is applied now and reapplied in a short burst while Explorer finishes
-            // creating the tab.
+            // full width. The layout is applied now and held for a moment while Explorer finishes creating the
+            // tab.
             ExplorerWindow owner;
             IntPtr parent = NM.GetParent(hwnd);
             if (parent != IntPtr.Zero && _windows.TryGetValue(parent, out owner) && owner.IsContentHost(hwnd))
             {
                 owner.ApplyLayout();
-                Burst();
+                owner.Hold();
                 return;
             }
 
-            if (!IsExplorerFolder(hwnd)) return;
-            if (_windows.ContainsKey(hwnd)) return;
-            QueueAttach(hwnd);
+            // A window that got its pane before it was shown. The pane appears with it.
+            if (_windows.TryGetValue(hwnd, out owner))
+            {
+                owner.ApplyLayout();
+                owner.Hold();
+                return;
+            }
+
+            if (IsExplorerFolder(hwnd)) QueueAttach(hwnd);
+            // The content of a window that waits for its pane.
+            else if (_pending.ContainsKey(parent) && NM.ClassOf(hwnd) == ExplorerContent.TabClass) AttachPending();
         }
 
         private void OnLocationEvent(uint eventType, IntPtr hwnd, int idObject, int idChild, uint thread)
@@ -174,8 +130,19 @@ namespace QuickPane.Explorer
             if (_windows.Count == 0) return;
             ExplorerWindow owner;
             IntPtr parent = NM.GetParent(hwnd);
-            if (parent != IntPtr.Zero && _windows.TryGetValue(parent, out owner) && owner.IsContentHost(hwnd))
-                owner.ApplyLayout();
+            if (parent == IntPtr.Zero) return;
+            if (_windows.TryGetValue(parent, out owner))
+            {
+                if (owner.IsContentHost(hwnd)) owner.ApplyLayout();
+            }
+            // The content inside a tab. A navigation takes back the space that a drag had Explorer reserve.
+            else if (_windows.TryGetValue(NM.GetParent(parent), out owner) && owner.IsContentHost(parent)) owner.ApplyLayout();
+        }
+
+        private void OnDragEvent(uint eventType, IntPtr hwnd, int idObject, int idChild, uint thread)
+        {
+            ExplorerWindow win;
+            if (idObject == NM.OBJID_WINDOW && _windows.TryGetValue(hwnd, out win)) win.Dragged(eventType == NM.EVENT_SYSTEM_MOVESIZESTART);
         }
 
         /// <summary>Move keyboard focus into the pane of the Explorer window in front, for the keyboard
@@ -188,7 +155,7 @@ namespace QuickPane.Explorer
 
         private void OnForegroundEvent(uint eventType, IntPtr hwnd, int idObject, int idChild, uint thread)
         {
-            if (_windows.TryGetValue(hwnd, out var win)) { win.ApplyLayout(); Burst(); }
+            if (_windows.TryGetValue(hwnd, out var win)) { win.ApplyLayout(); win.Hold(); }
         }
 
         private static bool IsExplorerFolder(IntPtr hwnd)
@@ -222,7 +189,16 @@ namespace QuickPane.Explorer
             catch (Exception ex) { Log.Error("DumpChildren failed", ex); }
         }
 
-        private void OnRetryTick(object sender, EventArgs e)
+        // Building a pane handles messages, and an event that comes in with them can ask for the same window again.
+        private void AttachPending()
+        {
+            if (_attaching) return;
+            _attaching = true;
+            try { AttachEach(); }
+            finally { _attaching = false; }
+        }
+
+        private void AttachEach()
         {
             if (_pending.Count == 0) { _retryTimer.Stop(); return; }
 
@@ -234,12 +210,9 @@ namespace QuickPane.Explorer
                 if (_windows.ContainsKey(hwnd)) { done.Add(hwnd); continue; }
 
                 var win = new ExplorerWindow(hwnd);
-                win.OnFirstShown = () => Burst(); // hold the split briefly the moment the strip first appears
                 if (win.TryAttach())
                 {
                     _windows[hwnd] = win;
-                    TrackAttached(win, true);
-                    Burst();
                     done.Add(hwnd);
                 }
                 else
@@ -281,7 +254,6 @@ namespace QuickPane.Explorer
                     ExplorerWindow win;
                     if (!_windows.TryGetValue(hwnd, out win)) continue;
                     _windows.Remove(hwnd);
-                    TrackAttached(win, false);
                     try { win.Dispose(); } catch (Exception ex) { Log.Error("prune dispose", ex); }
                     Log.Info("Explorer window pruned (missed destroy) " + hwnd.ToString("X"));
                 }
@@ -295,49 +267,10 @@ namespace QuickPane.Explorer
             }, IntPtr.Zero);
         }
 
-        // ---- device-change sink ---------------------------------------------
-
-        private void CreateDeviceSink()
-        {
-            try
-            {
-                // Top-level hidden window. It must not be message-only, because message-only windows
-                // do not receive the WM_DEVICECHANGE broadcast.
-                var p = new HwndSourceParameters("QuickPaneDeviceSink")
-                {
-                    Width = 1,
-                    Height = 1,
-                    WindowStyle = unchecked((int)NM.WS_POPUP),
-                    ExtendedWindowStyle = unchecked((int)NM.WS_EX_TOOLWINDOW) // keep it out of Alt+Tab
-                };
-                _deviceSink = new HwndSource(p);
-                _deviceSink.AddHook(DeviceHook);
-            }
-            catch (Exception ex)
-            {
-                Log.Error("device sink create failed", ex);
-            }
-        }
-
-        private IntPtr DeviceHook(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
-        {
-            if ((uint)msg == WM_DEVICECHANGE)
-            {
-                try { DrivesChanged?.Invoke(); } catch (Exception ex) { Log.Error("DrivesChanged handler", ex); }
-            }
-            return IntPtr.Zero;
-        }
-
         // ---- teardown --------------------------------------------------------
 
         public void Dispose()
         {
-            _stopEnforcer = true;
-            try { _burstSignal.Set(); } catch { } // wake the enforcer out of its idle wait so it can exit
-            try { if (_enforcer != null && !_enforcer.Join(200)) { } } catch { }
-            try { _burstSignal.Dispose(); } catch { }
-            lock (_snapLock) _attached.Clear();
-
             try { _retryTimer?.Stop(); } catch { }
             try { _sweepTimer?.Stop(); } catch { }
 
@@ -345,13 +278,15 @@ namespace QuickPane.Explorer
             {
                 try { win.Dispose(); } catch (Exception ex) { Log.Error("window dispose", ex); }
             }
+            var waited = System.Diagnostics.Stopwatch.StartNew();
+            foreach (var win in _windows.Values) win.WaitForRelease(ExitWaitMs - (int)waited.ElapsedMilliseconds);
             _windows.Clear();
             _pending.Clear();
 
             try { _lifecycleHook?.Dispose(); } catch { }
             try { _locationHook?.Dispose(); } catch { }
             try { _foregroundHook?.Dispose(); } catch { }
-            try { _deviceSink?.Dispose(); } catch { }
+            try { _dragHook?.Dispose(); } catch { }
         }
     }
 }

@@ -3,8 +3,8 @@
 // Reason: filtering the rows in memory is instant at any number of pins and needs no disk search.
 // Defines: SearchSection.
 // Doc: docs/notes/QuickPane/UI/SearchSection.cs.md
-using System;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
@@ -19,19 +19,13 @@ namespace QuickPane.UI
     /// </summary>
     internal sealed class SearchSection : UserControl
     {
-        private readonly StackPanel _root = new StackPanel();
-        private TextBox _box;
-        private TextBlock _hint;
+        private readonly TextBox _box;
+        private readonly TextBlock _hint;
 
-        public SearchSection()
+        /// <param name="filter">The pane's filter. The box starts with the text that is in it.</param>
+        public SearchSection(PaneFilter filter)
         {
             Focusable = false;
-            Content = _root;
-        }
-
-        public void Build(Action<string> navigate)
-        {
-            _root.Children.Clear();
 
             var host = new Border
             {
@@ -52,7 +46,7 @@ namespace QuickPane.UI
                 Text = "",                       // Segoe MDL2 search
                 FontFamily = new FontFamily("Segoe MDL2 Assets"),
                 FontSize = 11,
-                Opacity = 0.6,
+                Opacity = UiHelpers.Faded(0.6),
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(6, 0, 0, 0),
                 Foreground = UiHelpers.AppBrush("TextSecondary")
@@ -68,13 +62,13 @@ namespace QuickPane.UI
                 Foreground = UiHelpers.AppBrush("TextPrimary"),
                 CaretBrush = UiHelpers.AppBrush("TextPrimary"),
                 VerticalAlignment = VerticalAlignment.Center,
-                Text = PaneFilter.Text
+                Text = filter.Text
             };
+            AutomationProperties.SetName(_box, "Filter the pane");
             _box.TextChanged += (s, e) =>
             {
-                PaneFilter.Text = _box.Text;
-                if (_hint != null)
-                    _hint.Visibility = _box.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+                filter.Text = _box.Text;
+                _hint.Visibility = _box.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
             };
             _box.PreviewKeyDown += OnKey;
             // Clicking a box inside a non-activating pane leaves the keyboard where it was, so the box
@@ -87,7 +81,7 @@ namespace QuickPane.UI
                 Text = "Type to filter",
                 FontSize = 12,
                 Margin = new Thickness(2, 0, 0, 0),
-                Opacity = 0.55,
+                Opacity = UiHelpers.Faded(0.55),
                 IsHitTestVisible = false,   // clicks fall through to the box underneath
                 VerticalAlignment = VerticalAlignment.Center,
                 Foreground = UiHelpers.AppBrush("TextSecondary"),
@@ -99,7 +93,7 @@ namespace QuickPane.UI
             row.Children.Add(_box);
 
             host.Child = row;
-            _root.Children.Add(host);
+            Content = host;
         }
 
         private void OnKey(object sender, KeyEventArgs e)
@@ -120,7 +114,6 @@ namespace QuickPane.UI
         /// <summary>Put the caret in the box, for the keyboard shortcut that jumps to the pane.</summary>
         public void FocusBox()
         {
-            if (_box == null) return;
             GrabKeyboard();
             _box.Focus();
             _box.SelectAll();

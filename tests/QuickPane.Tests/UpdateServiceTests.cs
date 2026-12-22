@@ -55,5 +55,14 @@ namespace QuickPane.Tests
             Version v;
             Assert.That(UpdateService.TryParseTag(null, out v), Is.False);
         }
+
+        [TestCase("3.13", "3.13")]
+        [TestCase("3.13.0", "3.13.0")]
+        [TestCase("3.13.0.0", "3.13.0")]
+        [TestCase("3.13.0.2", "3.13.0.2")]
+        public void Display_ReadsLikeAReleaseTag(string version, string shown)
+        {
+            Assert.That(UpdateService.Display(new Version(version)), Is.EqualTo(shown));
+        }
     }
 }

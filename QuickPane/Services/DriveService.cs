@@ -1,7 +1,12 @@
+// DriveService.cs
+// Purpose: the list of fixed, removable and network drives for the This PC row, read on a background thread.
+// Reason: a sleeping disk or a mapped drive whose server is gone holds up a drive query for seconds.
+// Defines: DriveItem, DriveService.
+// Doc: docs/notes/QuickPane/Services/DriveService.cs.md
 using System;
 using System.Collections.Generic;
 using System.IO;
-using QuickPane.Services;
+using System.Linq;
 
 namespace QuickPane.Services
 {
@@ -27,50 +32,68 @@ namespace QuickPane.Services
         }
     }
 
-    /// <summary>
-    /// Snapshots fixed, removable, and network drives for the Computer section. IsReady, volume
-    /// labels, and sizes are queried in full only on the background worker: a mapped network drive
-    /// whose server is gone blocks those calls for many seconds, and this used to run on the UI
-    /// thread on every pane rebuild. The synchronous path returns the cached snapshot (details for
-    /// fixed local drives only on the very first call) and kicks a refresh.
-    /// </summary>
+    /// <summary>The pane reads the last list and never waits for a drive. A refresh runs on a background
+    /// thread, and Refreshed is raised when a drive came, went or changed its name.</summary>
     public sealed class DriveService
     {
-        /// <summary>Raised on the UI thread when a background refresh replaced the snapshot.</summary>
+        /// <summary>Raised on the UI thread when the list is different from the one shown before.</summary>
         public event Action Refreshed;
 
-        private volatile List<DriveItem> _cache;
-        private int _refreshing;
+        private readonly object _gate = new object();
+        private volatile List<DriveItem> _drives = new List<DriveItem>();
+        private bool _refreshing, _refreshAgain;
 
-        public List<DriveItem> GetDrives()
+        /// <summary>The drives found by the last refresh.</summary>
+        public List<DriveItem> GetDrives() { return _drives; }
+
+        /// <summary>The newest facts about one drive, for its tooltip, or null when it is gone.</summary>
+        public DriveItem Find(string rootPath)
         {
-            var c = _cache;
-            if (c == null)
-            {
-                c = Snapshot(fullDetail: false); // fixed drives only; instant
-                _cache = c;
-                RefreshAsync();
-            }
-            return c;
+            return _drives.FirstOrDefault(d => string.Equals(d.RootPath, rootPath, StringComparison.OrdinalIgnoreCase));
         }
 
-        /// <summary>Re-query everything (including slow volumes) on the worker.</summary>
+        /// <summary>Query every drive again on a background thread. A request that arrives during a query
+        /// runs one more after it.</summary>
         public void RefreshAsync()
         {
-            if (System.Threading.Interlocked.Exchange(ref _refreshing, 1) == 1) return;
-            WorkQueue.Post(() =>
+            lock (_gate)
             {
-                try
-                {
-                    var list = Snapshot(fullDetail: true);
-                    _cache = list;
-                    WorkQueue.PostUI(() => { Refreshed?.Invoke(); });
-                }
-                finally { System.Threading.Interlocked.Exchange(ref _refreshing, 0); }
-            });
+                if (_refreshing) { _refreshAgain = true; return; }
+                _refreshing = true;
+            }
+            WorkQueue.PostNetworkCheck(Refresh);
         }
 
-        private static List<DriveItem> Snapshot(bool fullDetail)
+        private void Refresh()
+        {
+            // The first list shows every drive at once. Only fixed disks are asked for their name in it, and
+            // a mapped drive that does not answer holds up nothing but its own row.
+            if (_drives.Count == 0) Publish(Snapshot(false));
+            Publish(Snapshot(true));
+
+            lock (_gate)
+            {
+                _refreshing = _refreshAgain;
+                _refreshAgain = false;
+                if (!_refreshing) return;
+            }
+            WorkQueue.PostNetworkCheck(Refresh);
+        }
+
+        private void Publish(List<DriveItem> found)
+        {
+            bool same = Describe(found) == Describe(_drives);
+            _drives = found;
+            if (!same) WorkQueue.PostUI(() => { Refreshed?.Invoke(); });
+        }
+
+        // What a drive row shows. Free space is left out: it changes all the time and is read by the tooltip.
+        private static string Describe(List<DriveItem> drives)
+        {
+            return string.Join("|", drives.Select(d => d.RootPath + d.Label + d.Ready));
+        }
+
+        private static List<DriveItem> Snapshot(bool askEveryDrive)
         {
             var list = new List<DriveItem>();
             DriveInfo[] drives;
@@ -94,22 +117,14 @@ namespace QuickPane.Services
                         IsRemovable = d.DriveType == DriveType.Removable
                     };
 
-                    // IsReady / labels / sizes can block on non-fixed volumes, so the quick pass
-                    // leaves them at optimistic defaults and the worker fills them in.
-                    bool queryDetail = fullDetail || d.DriveType == DriveType.Fixed;
-                    if (queryDetail && d.IsReady)
+                    item.Label = DefaultLabel(d.DriveType);
+                    if (!askEveryDrive && d.DriveType != DriveType.Fixed) item.Ready = true; // not asked yet
+                    else if (d.IsReady)
                     {
                         item.Ready = true;
-                        item.Label = string.IsNullOrWhiteSpace(d.VolumeLabel)
-                            ? DefaultLabel(d.DriveType)
-                            : d.VolumeLabel;
+                        if (!string.IsNullOrWhiteSpace(d.VolumeLabel)) item.Label = d.VolumeLabel;
                         item.TotalBytes = d.TotalSize;
                         item.FreeBytes = d.TotalFreeSpace;
-                    }
-                    else
-                    {
-                        item.Ready = !queryDetail; // assume alive until the worker says otherwise
-                        item.Label = DefaultLabel(d.DriveType);
                     }
 
                     list.Add(item);

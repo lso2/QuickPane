@@ -1,3 +1,8 @@
+// RecentAppsService.cs
+// Purpose: the list of programs used lately: brought to the front, or seen using a Save or Open dialog.
+// Reason: Windows' own tally (UserAssist) is empty where activity history is off, and this list is built from what the pane sees.
+// Defines: RecentAppsService, RecentAppsService.Entry.
+// Doc: docs/notes/QuickPane/Services/RecentAppsService.cs.md
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -11,10 +16,6 @@ namespace QuickPane.Services
     /// app on the list: bringing it to the front, and using its Save or Open dialog. Which of those the
     /// pane shows is a setting, because "the apps I work in" and "the apps I save from" are different
     /// lists to different people.
-    ///
-    /// Windows keeps its own tally of program launches in UserAssist, but it is empty on machines where
-    /// activity history is turned off or a cleaner has been through, so the list is built here instead of
-    /// read from there.
     /// </summary>
     public sealed class RecentAppsService
     {
@@ -34,22 +35,51 @@ namespace QuickPane.Services
         private readonly string _file;
         private readonly object _gate = new object();
 
-        /// <summary>Raised when the list changes. The flag is true when a person asked for it, which is
-        /// what tells the pane to redraw at once rather than waiting for a quiet moment.</summary>
+        // Names read from the programs' own files, by path. Reading one opens the file.
+        private readonly Dictionary<string, string> _names = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>Raised on the UI thread when something the rows show has changed. The flag is true when
+        /// a person asked for the change.</summary>
         public event Action<bool> Changed;
 
         private void Raise(bool asked)
         {
-            var h = Changed;
-            if (h != null) h(asked);
+            WorkQueue.PostUI(() =>
+            {
+                var h = Changed;
+                if (h != null) h(asked);
+            });
         }
 
         public RecentAppsService()
+            : this(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), @"QuickPane\recentapps.txt"))
         {
-            var dir = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "QuickPane");
-            _file = Path.Combine(dir, "recentapps.txt");
+        }
+
+        /// <summary>The service with another place for its list. The tests use a file of their own.</summary>
+        internal RecentAppsService(string file)
+        {
+            _file = file;
             Load();
+            WorkQueue.Post(CheckPrograms);
+        }
+
+        // The browser rows open out into profiles, which are read from each browser's own files.
+        private void CheckPrograms()
+        {
+            bool dropped = DropGone(), found = false;
+            foreach (var e in Items) found |= BrowserProfiles.Refresh(e.ExePath);
+            if (dropped) Save();
+            if (dropped || found) Raise(false);
+        }
+
+        // An update can put a program in another folder, and an uninstalled one is nowhere. A drive that is not
+        // a fixed disk can be away for a while, and its programs stay on the list. True when an entry was dropped.
+        private bool DropGone()
+        {
+            var gone = Items.Where(e => IsInstallersCopy(e.ExePath) ||
+                PathStatus.IsLocalDisk(e.ExePath) && !File.Exists(e.ExePath)).ToList();
+            lock (_gate) return _items.RemoveAll(gone.Contains) > 0;
         }
 
         /// <summary>Everything recorded, most recent first.</summary>
@@ -72,13 +102,13 @@ namespace QuickPane.Services
         /// <summary>An app whose file dialog the pane was sent to a folder from.</summary>
         public void RecordDialog(string exePath, string folder)
         {
-            Record(exePath, folder, true, false);
+            WorkQueue.Post(() => Record(exePath, folder, true, false));
         }
 
         /// <summary>An app brought to the front.</summary>
         public void RecordRunning(string exePath)
         {
-            Record(exePath, null, false, true);
+            WorkQueue.Post(() => Record(exePath, null, false, true));
         }
 
         private void Record(string exePath, string folder, bool fromDialog, bool fromOpen)
@@ -86,11 +116,15 @@ namespace QuickPane.Services
             if (string.IsNullOrWhiteSpace(exePath)) return;
             if (!IsWorthListing(exePath)) return;
 
-            string name = FriendlyName(exePath);
+            string name;
+            if (!_names.TryGetValue(exePath, out name)) _names[exePath] = name = FriendlyName(exePath);
             if (string.IsNullOrWhiteSpace(name)) return;
 
+            bool profiles = BrowserProfiles.Refresh(exePath);
+            bool dropped = DropGone(), changed;
             lock (_gate)
             {
+                var before = Describe();
                 var existing = _items.FirstOrDefault(
                     e => string.Equals(e.ExePath, exePath, StringComparison.OrdinalIgnoreCase));
                 if (existing != null) _items.Remove(existing);
@@ -101,7 +135,7 @@ namespace QuickPane.Services
                     ExePath = exePath,
                     // A later sighting that carries no folder must not erase the folder already known.
                     Folder = !string.IsNullOrWhiteSpace(folder)
-                        ? folder.TrimEnd('\\')
+                        ? PathStatus.WithoutTrailingSlash(folder)
                         : (existing != null ? existing.Folder : null),
                     When = DateTime.Now,
                     FromDialog = fromDialog || (existing != null && existing.FromDialog),
@@ -109,10 +143,17 @@ namespace QuickPane.Services
                 });
 
                 while (_items.Count > MaxEntries) _items.RemoveAt(_items.Count - 1);
+                changed = dropped || Describe() != before;
             }
 
-            Save();
-            Raise(false);
+            if (changed) Save();
+            if (changed || profiles) Raise(false);
+        }
+
+        // Everything the rows show or are chosen by. Called with _gate held.
+        private string Describe()
+        {
+            return string.Join("|", _items.Select(e => e.Name + ">" + e.ExePath + ">" + e.Folder + ">" + e.FromDialog + e.FromOpen));
         }
 
         public void Forget(string exePath)
@@ -120,14 +161,14 @@ namespace QuickPane.Services
             if (string.IsNullOrWhiteSpace(exePath)) return;
             lock (_gate)
                 _items.RemoveAll(e => string.Equals(e.ExePath, exePath, StringComparison.OrdinalIgnoreCase));
-            Save();
+            WorkQueue.Post(Save);
             Raise(true);
         }
 
         public void Clear()
         {
             lock (_gate) _items.Clear();
-            Save();
+            WorkQueue.Post(Save);
             Raise(true);
         }
 
@@ -144,11 +185,18 @@ namespace QuickPane.Services
             "openwith.exe", "dllhost.exe", "taskhostw.exe", "ctfmon.exe", "backgroundtaskhost.exe"
         };
 
+        // An installer runs from a copy of itself in a temporary folder, and removes the copy at the end.
+        private static bool IsInstallersCopy(string exePath)
+        {
+            return exePath.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase) ||
+                exePath.IndexOf(@"\AppData\Local\Temp\", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
         private static bool IsWorthListing(string exePath)
         {
             try
             {
-                if (!File.Exists(exePath)) return false;
+                if (!File.Exists(exePath) || IsInstallersCopy(exePath)) return false;
 
                 var leaf = Path.GetFileName(exePath);
                 if (NeverList.Any(n => string.Equals(n, leaf, StringComparison.OrdinalIgnoreCase))) return false;
@@ -255,8 +303,7 @@ namespace QuickPane.Services
             {
                 List<Entry> snapshot;
                 lock (_gate) snapshot = _items.ToList();
-                Directory.CreateDirectory(Path.GetDirectoryName(_file));
-                File.WriteAllLines(_file, snapshot.Select(e =>
+                TextFile.Replace(_file, snapshot.Select(e =>
                     e.Name + "|" + e.ExePath + "|" + (e.Folder ?? "") + "|" + e.When.ToString("o") + "|" +
                     ((e.FromDialog ? "dialog" : "") + (e.FromOpen ? ",open" : "")).Trim(',')));
             }

@@ -1,15 +1,13 @@
 // GroupStore.Profiles.cs
-// Purpose: group folder operations across profiles for the settings page: list, create, move, copy, reorder, recycle.
-// Reason: these are static operations on any profile's groups root, separate from the active profile's loaded groups.
-// Defines: GroupStore (partial): static cross-profile group operations.
+// Purpose: group folders of any profile, for the profile columns in Settings: list, create, move, copy, reorder, recycle.
+// Reason: these work on a groups folder by its path, separate from the active profile's loaded groups.
+// Defines: GroupStore (partial): ListGroups, CreateGroupIn, DeleteGroupFolder, MoveGroupTo, CopyGroupTo, IsRoot, OrderGroups, Recycle.
 // Doc: docs/notes/QuickPane/Services/GroupStore.Profiles.cs.md
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Runtime.InteropServices;
 using System.Linq;
-using System.Text.RegularExpressions;
-using System.Threading;
+using System.Runtime.InteropServices;
 using QuickPane.Models;
 using NM = QuickPane.Interop.NativeMethods;
 
@@ -17,49 +15,113 @@ namespace QuickPane.Services
 {
     public partial class GroupStore
     {
-        // ---- cross-profile group operations ----------------------------------
-        // The settings page shows one column per profile. These read and move/copy group folders between
-        // each profile's own groups root, identified by its expanded folder path.
-
-        /// <summary>List (folderPath, displayName) of the groups under an expanded root, in order.</summary>
-        public static List<Tuple<string, string>> ListGroups(string expandedRoot)
+        /// <summary>List (folderPath, displayName) of the groups in a groups folder, in order, and hand it to
+        /// <paramref name="done"/> on the UI thread. It runs after the edits asked for before it. The list is null for a
+        /// folder that cannot be read.</summary>
+        public void ListGroups(string root, Action<List<Tuple<string, string>>> done)
         {
-            var list = new List<Tuple<string, string>>();
-            try
+            PostWhenFound(root, found =>
             {
-                if (!Directory.Exists(expandedRoot)) return list;
-                var items = new List<Tuple<int, string, string>>();
-                foreach (var d in Directory.GetDirectories(expandedRoot))
+                List<Tuple<string, string>> list = null;
+                try
                 {
-                    int o; string n; Split(Path.GetFileName(d), out o, out n);
-                    items.Add(Tuple.Create(o, d, n));
+                    if (found) list = Directory.Exists(root)
+                        ? Folders(root).Select(e => Tuple.Create(e.Path, e.Name)).ToList()
+                        : new List<Tuple<string, string>>();
                 }
-                foreach (var it in items.OrderBy(x => x.Item1).ThenBy(x => x.Item3, StringComparer.CurrentCultureIgnoreCase))
-                    list.Add(Tuple.Create(it.Item2, it.Item3));
-            }
-            catch (Exception ex) { Log.Error("ListGroups failed", ex); }
-            return list;
+                catch (Exception ex) { Log.Error("ListGroups failed", ex); }
+                WorkQueue.PostUI(() => done(list));
+            });
         }
 
-        /// <summary>Create a new group folder (with a first tab) under any expanded root.</summary>
-        public static void CreateGroupFolder(string expandedRoot, string name)
+        /// <summary>Add a group, with its first tab, to a groups folder.</summary>
+        public void CreateGroupIn(string root, string name)
         {
-            try
+            Edit("create group", () =>
             {
-                name = Sanitize(name);
-                if (string.IsNullOrWhiteSpace(name)) name = "Group";
-                Directory.CreateDirectory(expandedRoot);
-                var folder = UniqueDir(expandedRoot, NextOrderInRoot(expandedRoot), name);
-                Directory.CreateDirectory(folder);
-                Directory.CreateDirectory(Path.Combine(folder, "01_" + name)); // first tab
-            }
-            catch (Exception ex) { Log.Error("CreateGroupFolder failed", ex); }
+                Directory.CreateDirectory(root);
+                NewGroup(root, name);
+            });
         }
 
-        /// <summary>Delete a group folder and its contents.</summary>
-        public static void DeleteGroupFolder(string folder)
+        /// <summary>Send a group folder and its contents to the Recycle Bin.</summary>
+        public void DeleteGroupFolder(string folder)
         {
+            Edit("delete group", () => Recycle(folder));
+        }
+
+        /// <summary>Move a group folder into another profile's groups folder (drag between columns).</summary>
+        public void MoveGroupTo(string folder, string destRoot)
+        {
+            Edit("move group to a profile", () => MoveInto(folder, destRoot));
+        }
+
+        /// <summary>The same for a group in the pane.</summary>
+        public void MoveGroupTo(PinnedGroup group, string destRoot)
+        {
+            Edit("move group to a profile", () => MoveInto(Now(group), destRoot));
+        }
+
+        /// <summary>Copy a group folder into another profile's groups folder (Ctrl-drag between columns).</summary>
+        public void CopyGroupTo(string folder, string destRoot)
+        {
+            Edit("copy group to a profile", () => CopyInto(folder, destRoot));
+        }
+
+        /// <summary>The same for a group in the pane.</summary>
+        public void CopyGroupTo(PinnedGroup group, string destRoot)
+        {
+            Edit("copy group to a profile", () => CopyInto(Now(group), destRoot));
+        }
+
+        /// <summary>True for the groups folder that is on screen.</summary>
+        public bool IsRoot(string folder)
+        {
+            try { return SamePath(Path.GetFullPath(folder).TrimEnd('\\'), Root); }
+            catch (Exception ex) when (ex is ArgumentException || ex is NotSupportedException || ex is PathTooLongException) { return false; }
+        }
+
+        private void MoveInto(string folder, string destRoot)
+        {
+            var into = Path.GetFullPath(Directory.CreateDirectory(destRoot).FullName).TrimEnd('\\');
+            if (SamePath(Path.GetDirectoryName(folder), into)) return;
+            if (SamePath(Path.GetPathRoot(folder), Path.GetPathRoot(into)))
+            {
+                var all = Folders(into);
+                all.Add(FolderEntry(folder));
+                Arrange(into, all, false);
+                return;
+            }
+            // Another drive: Windows renames a folder only within one.
+            CopyInto(folder, into);
             Recycle(folder);
+        }
+
+        private static void CopyInto(string folder, string destRoot)
+        {
+            var into = Directory.CreateDirectory(destRoot).FullName;
+            CopyDir(folder, NewFolder(into, FolderEntry(folder).Name));
+        }
+
+        /// <summary>Put the groups of a groups folder in this order (drag within a column).</summary>
+        public void OrderGroups(string root, List<string> folders)
+        {
+            Edit("reorder groups", () =>
+            {
+                var all = Folders(root).OrderBy(e =>
+                {
+                    int at = folders.FindIndex(f => SamePath(f, e.Path));
+                    return at < 0 ? int.MaxValue : at;
+                }).ToList();
+                Arrange(root, all, false);
+            });
+        }
+
+        private static void CopyDir(string src, string dst)
+        {
+            Directory.CreateDirectory(dst);
+            foreach (var f in Directory.GetFiles(src)) File.Copy(f, Path.Combine(dst, Path.GetFileName(f)), true);
+            foreach (var d in Directory.GetDirectories(src)) CopyDir(d, Path.Combine(dst, Path.GetFileName(d)));
         }
 
         /// <summary>
@@ -93,77 +155,6 @@ namespace QuickPane.Services
                 finally { Marshal.FreeHGlobal(buffer); }
             }
             catch (Exception ex) { Log.Error("recycle folder '" + folder + "'", ex); }
-        }
-
-        /// <summary>Move a group folder into another profile's groups root (drag between columns).</summary>
-        public static void MoveGroupFolder(string groupFolder, string destExpandedRoot)
-        {
-            try
-            {
-                if (string.IsNullOrEmpty(groupFolder) || !Directory.Exists(groupFolder)) return;
-                Directory.CreateDirectory(destExpandedRoot);
-                if (string.Equals(Path.GetDirectoryName(groupFolder), destExpandedRoot.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)) return;
-                int o; string name; Split(Path.GetFileName(groupFolder), out o, out name);
-                var dest = UniqueDir(destExpandedRoot, NextOrderInRoot(destExpandedRoot), name);
-                Directory.Move(groupFolder, dest);
-            }
-            catch (Exception ex) { Log.Error("MoveGroupFolder failed", ex); }
-        }
-
-        /// <summary>Copy a group folder into another profile's groups root (Ctrl-drag between columns).</summary>
-        public static void CopyGroupFolder(string groupFolder, string destExpandedRoot)
-        {
-            try
-            {
-                if (string.IsNullOrEmpty(groupFolder) || !Directory.Exists(groupFolder)) return;
-                Directory.CreateDirectory(destExpandedRoot);
-                int o; string name; Split(Path.GetFileName(groupFolder), out o, out name);
-                var dest = UniqueDir(destExpandedRoot, NextOrderInRoot(destExpandedRoot), name);
-                CopyDir(groupFolder, dest);
-            }
-            catch (Exception ex) { Log.Error("CopyGroupFolder failed", ex); }
-        }
-
-        /// <summary>Reorder the group folders under one profile's expanded root (drag-to-reorder within a
-        /// profile's own group list in the settings page). Static and root-based like the other
-        /// cross-profile helpers above, so it works on any profile column, active or not.</summary>
-        public static void ReorderGroupFolders(string expandedRoot, List<string> orderedFolders)
-        {
-            try
-            {
-                var plan = new List<Tuple<string, string, string>>();
-                for (int i = 0; i < orderedFolders.Count; i++)
-                {
-                    int o; string name; Split(Path.GetFileName(orderedFolders[i]), out o, out name);
-                    plan.Add(Tuple.Create(orderedFolders[i],
-                        Path.Combine(expandedRoot, "~ord~" + Guid.NewGuid().ToString("N")),
-                        Path.Combine(expandedRoot, (i + 1).ToString("00") + "_" + name)));
-                }
-                TwoPhaseRename(plan, isDir: true);
-            }
-            catch (Exception ex) { Log.Error("ReorderGroupFolders failed", ex); }
-        }
-
-        private static int NextOrderInRoot(string root)
-        {
-            int max = 0;
-            try
-            {
-                foreach (var d in Directory.GetDirectories(root))
-                {
-                    int o; string n; Split(Path.GetFileName(d), out o, out n);
-                    if (o != int.MaxValue && o > max) max = o;
-                }
-            }
-            catch { }
-            return max + 1;
-        }
-
-        private static void CopyDir(string src, string dst)
-        {
-            Directory.CreateDirectory(dst);
-            foreach (var f in Directory.GetFiles(src)) File.Copy(f, Path.Combine(dst, Path.GetFileName(f)), true);
-            foreach (var d in Directory.GetDirectories(src)) CopyDir(d, Path.Combine(dst, Path.GetFileName(d)));
         }
     }
 }

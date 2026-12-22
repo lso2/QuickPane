@@ -1,3 +1,8 @@
+// WorkQueue.cs
+// Purpose: the app's background threads, one set per kind of work, and the way back to the UI thread.
+// Reason: the UI thread shares Explorer's input queue and never waits. A wait on a dead share or a long copy holds up only its own kind of work.
+// Defines: WorkQueue.
+// Doc: docs/notes/QuickPane/Services/WorkQueue.cs.md
 using System;
 using System.Collections.Concurrent;
 using System.Threading;
@@ -5,26 +10,61 @@ using System.Threading;
 namespace QuickPane.Services
 {
     /// <summary>
-    /// One shared background STA worker for everything that can touch a slow disk, the network, or
-    /// cross-process COM: shortcut resolution, Shell.Application navigation, icon extraction, and
-    /// existence probes. This matters because in Inside mode the UI thread is input-attached to
-    /// Explorer (and to any app hosting a file dialog we embedded in), so a single blocking call on
-    /// the UI thread stalls input for the whole shell even though CPU stays idle. Posting here means
-    /// the only thread that ever waits on I/O is this one.
+    /// Everything that can wait on a disk, the network or another process runs here. Work of one kind
+    /// runs in the order it was posted, except network checks, which run up to 3 at a time.
     /// </summary>
     internal static class WorkQueue
     {
-        private static readonly BlockingCollection<Action> Queue = new BlockingCollection<Action>();
-        private static Thread _thread;
-        private static readonly object Gate = new object();
+        private static readonly Lane General = new Lane("QuickPaneWorker", 1);
+        private static readonly Lane Navigation = new Lane("QuickPaneNavigation", 1);
+        private static readonly Lane Groups = new Lane("QuickPaneGroups", 1);
+        private static readonly Lane Recents = new Lane("QuickPaneRecents", 1);
+        private static readonly Lane LocalChecks = new Lane("QuickPaneLocalChecks", 1);
+        private static readonly Lane NetworkChecks = new Lane("QuickPaneNetworkChecks", 3);
 
-        /// <summary>Queue work on the worker thread. Never blocks the caller.</summary>
-        public static void Post(Action work)
+        /// <summary>Short work with no lane of its own: saved lists, Start menu icons, shortcuts.</summary>
+        public static void Post(Action work) { General.Add(work); }
+
+        /// <summary>A folder click, driving an Explorer window or a file dialog.</summary>
+        public static void PostNavigation(Action work) { Navigation.Add(work); }
+
+        /// <summary>Edits to groups, tabs and pins, and the scans that follow them.</summary>
+        public static void PostGroups(Action work) { Groups.Add(work); }
+
+        /// <summary>The Recent list: the folder of the window in front, and rebuilding the list.</summary>
+        public static void PostRecents(Action work) { Recents.Add(work); }
+
+        /// <summary>Path checks, icons and folder listings on this PC's own disks.</summary>
+        public static void PostLocalCheck(Action work) { LocalChecks.Add(work); }
+
+        /// <summary>The same for shares, mapped and removable drives, and web requests.</summary>
+        public static void PostNetworkCheck(Action work) { NetworkChecks.Add(work); }
+
+        /// <summary>A move, copy or shortcut started by a drop, or opening a file with its program. Each one has
+        /// its own thread, and a small drop does not wait for a large copy.</summary>
+        public static void RunFileOperation(Action work)
         {
-            if (work == null) return;
-            EnsureThread();
-            try { Queue.Add(work); }
-            catch (InvalidOperationException) { /* shutting down */ }
+            if (work != null) StartThread("QuickPaneFileOperation", () => Run(work));
+        }
+
+        /// <summary>Move or size a window of another program. The call waits for that program, and each one
+        /// has its own thread.</summary>
+        public static void RunWindowMove(Action work)
+        {
+            if (work != null) StartThread("QuickPaneWindowMove", () => Run(work));
+        }
+
+        /// <summary>Wait for the group edits and short work posted before this call, up to a limit. For the exit
+        /// path only: the threads end with the process.</summary>
+        public static void Finish(int ms)
+        {
+            using (var done = new CountdownEvent(2))
+            {
+                Action signal = () => { try { done.Signal(); } catch (ObjectDisposedException) { } };
+                Groups.Add(signal);
+                General.Add(signal);
+                done.Wait(ms);
+            }
         }
 
         /// <summary>Run on the WPF UI thread without waiting for it.</summary>
@@ -37,27 +77,46 @@ namespace QuickPane.Services
             disp.BeginInvoke(work);
         }
 
-        private static void EnsureThread()
+        // STA, so the shell COM used in this work (IShellLink, Shell.Application, SHGetFileInfo) behaves
+        // the way it does on the UI thread.
+        private static void StartThread(string name, ThreadStart body)
         {
-            if (_thread != null) return;
-            lock (Gate)
-            {
-                if (_thread != null) return;
-                var t = new Thread(Loop) { IsBackground = true, Name = "QuickPaneWorker" };
-                // STA so the shell COM used here (IShellLink, Shell.Application, SHGetFileInfo)
-                // behaves the way it does on the UI thread.
-                t.SetApartmentState(ApartmentState.STA);
-                t.Start();
-                _thread = t;
-            }
+            var t = new Thread(body) { IsBackground = true, Name = name };
+            t.SetApartmentState(ApartmentState.STA);
+            t.Start();
         }
 
-        private static void Loop()
+        private static void Run(Action work)
         {
-            foreach (var work in Queue.GetConsumingEnumerable())
+            try { work(); }
+            catch (Exception ex) { Log.Error("background work failed", ex); }
+        }
+
+        /// <summary>A queue and the threads that empty it. The threads start with the first piece of work.</summary>
+        private sealed class Lane
+        {
+            private readonly BlockingCollection<Action> _queue = new BlockingCollection<Action>();
+            private readonly string _name;
+            private readonly int _threads;
+            private int _started;
+
+            public Lane(string name, int threads)
             {
-                try { work(); }
-                catch (Exception ex) { Log.Error("background work failed", ex); }
+                _name = name;
+                _threads = threads;
+            }
+
+            public void Add(Action work)
+            {
+                if (work == null) return;
+                if (Interlocked.Exchange(ref _started, 1) == 0)
+                    for (int i = 0; i < _threads; i++) StartThread(_name, Loop);
+                _queue.Add(work);
+            }
+
+            private void Loop()
+            {
+                foreach (var work in _queue.GetConsumingEnumerable()) Run(work);
             }
         }
     }

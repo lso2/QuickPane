@@ -4,6 +4,7 @@
 // Defines: ExplorerNavigator.
 // Doc: docs/notes/QuickPane/Interop/ExplorerNavigator.cs.md
 using System;
+using System.Collections.Generic;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using QuickPane.Services;
@@ -44,12 +45,12 @@ namespace QuickPane.Interop
             int GetWindow(out IntPtr hwnd);
         }
 
-        /// <summary>Navigate on the background worker. Enumerating shell windows is cross-process COM
+        /// <summary>Navigate on the navigation thread. Enumerating shell windows is cross-process COM
         /// that blocks for as long as Explorer is busy, and the UI thread shares Explorer's input queue
         /// in Inside mode, so this must never run there.</summary>
         public static void NavigateAsync(IntPtr topLevelHwnd, string path)
         {
-            WorkQueue.Post(() => Navigate(topLevelHwnd, path));
+            WorkQueue.PostNavigation(() => Navigate(topLevelHwnd, path));
         }
 
         // 0x800700AA is ERROR_BUSY surfaced through COM: the window is mid-operation rather than wrong
@@ -89,7 +90,48 @@ namespace QuickPane.Interop
         {
             if (string.IsNullOrEmpty(path)) return false;
             Log.Activity("explorer navigate to " + path);
+            try
+            {
+                bool found = false;
+                var activeTab = ActiveTabOf(topLevelHwnd);
+                bool navigated = Use(topLevelHwnd, activeTab, w =>
+                {
+                    found = true;
+                    return Navigate2WithRetry(w, path, topLevelHwnd, activeTab);
+                });
+                if (!found)
+                    Log.Event("navigate", "no navigation target matched Explorer hwnd " + topLevelHwnd.ToString("X") +
+                        ", so '" + path + "' was not opened in place.");
+                return navigated;
+            }
+            catch (Exception ex)
+            {
+                Log.Event("navigate", "in-place navigation failed for '" + path + "'", ex);
+                return false;
+            }
+        }
 
+        private const int NewTabStepMs = 40;
+
+        /// <summary>Open a path in a tab that was just added to a window. Explorer opens its start page there
+        /// first, and the path follows it. False when the tab was not ready within the limit.</summary>
+        public static bool NavigateNewTab(IntPtr topLevelHwnd, IntPtr tab, string path, int waitMs)
+        {
+            var waited = System.Diagnostics.Stopwatch.StartNew();
+            do
+            {
+                if (Use(topLevelHwnd, tab, w => !Convert.ToBoolean(Get(w, "Busy")) && Navigate2WithRetry(w, path, topLevelHwnd, IntPtr.Zero)))
+                    return true;
+                System.Threading.Thread.Sleep(NewTabStepMs);
+            }
+            while (waited.ElapsedMilliseconds < waitMs);
+            return false;
+        }
+
+        /// <summary>Run something on the automation object of an Explorer window, or of 1 tab in it when that is
+        /// given. False when there is none for it, or the action's own answer.</summary>
+        private static bool Use(IntPtr topLevelHwnd, IntPtr tab, Func<object, bool> action)
+        {
             object shell = null, windows = null;
             try
             {
@@ -103,40 +145,15 @@ namespace QuickPane.Interop
                 windows = Call(shell, "Windows");
                 if (windows == null) return false;
 
-                var firstTab = FirstTabOf(topLevelHwnd);
-                // Explorer places the active tab first in child Z order. With a single tab or a
-                // legacy window, the original top-level HWND match is sufficient.
-                var activeTab = firstTab != IntPtr.Zero &&
-                    NativeMethods.FindWindowEx(topLevelHwnd, firstTab, TabWindowClass, null) != IntPtr.Zero
-                    ? firstTab : IntPtr.Zero;
                 long target = topLevelHwnd.ToInt64();
                 int count = ToInt(Get(windows, "Count"));
                 for (int i = 0; i < count; i++)
                 {
-                    object w = null;
-                    try
-                    {
-                        w = Call(windows, "Item", i);
-                        if (w == null) continue;
-                        if (HwndOf(w) != target) continue;
-                        if (activeTab != IntPtr.Zero && BrowserWindowOf(w) != activeTab) continue;
-
-                        return Navigate2WithRetry(w, path, topLevelHwnd, activeTab);
-                    }
-                    catch (Exception ex)
-                    {
-                        Log.Event("navigate", "Navigate2 failed for '" + path + "'", ex);
-                    }
+                    var w = MatchAt(windows, i, target, tab);
+                    if (w == null) continue;
+                    try { return action(w); }
                     finally { Release(w); }
                 }
-
-                Log.Event("navigate", "no navigation target matched Explorer hwnd " + topLevelHwnd.ToString("X") +
-                    ", so '" + path + "' was not opened in place.");
-                return false;
-            }
-            catch (Exception ex)
-            {
-                Log.Event("navigate", "in-place navigation failed for '" + path + "'", ex);
                 return false;
             }
             finally
@@ -144,6 +161,53 @@ namespace QuickPane.Interop
                 Release(windows);
                 Release(shell);
             }
+        }
+
+        /// <summary>The browser object of every tab in an Explorer window, by the tab's handle. The caller releases
+        /// them.</summary>
+        public static void CollectBrowsers(IntPtr topLevelHwnd, Dictionary<IntPtr, object> into)
+        {
+            object shell = null, windows = null;
+            try
+            {
+                shell = Activator.CreateInstance(Type.GetTypeFromProgID("Shell.Application", true));
+                windows = Call(shell, "Windows");
+                int count = ToInt(Get(windows, "Count"));
+                for (int i = 0; i < count; i++)
+                {
+                    var w = MatchAt(windows, i, topLevelHwnd.ToInt64(), IntPtr.Zero);
+                    if (w == null) continue;
+                    try
+                    {
+                        IntPtr tab;
+                        var browser = BrowserOf(w);
+                        if (browser == null) continue;
+                        if (browser.GetWindow(out tab) == 0 && !into.ContainsKey(tab)) into[tab] = browser;
+                        else Release(browser);
+                    }
+                    finally { Release(w); }
+                }
+            }
+            finally
+            {
+                Release(windows);
+                Release(shell);
+            }
+        }
+
+        // The window at this place in the list when it is the wanted one, or null. A window that is closing at
+        // this moment throws, and the search goes on with the next.
+        private static object MatchAt(object windows, int index, long target, IntPtr tab)
+        {
+            object w = null;
+            try
+            {
+                w = Call(windows, "Item", index);
+                if (w != null && HwndOf(w) == target && (tab == IntPtr.Zero || BrowserWindowOf(w) == tab)) return w;
+            }
+            catch (Exception ex) when (ex is TargetInvocationException || ex is COMException || ex is InvalidCastException) { }
+            Release(w);
+            return null;
         }
 
         private static IntPtr FirstTabOf(IntPtr topLevelHwnd)
@@ -151,60 +215,50 @@ namespace QuickPane.Interop
             return NativeMethods.FindWindowEx(topLevelHwnd, IntPtr.Zero, TabWindowClass, null);
         }
 
+        /// <summary>The active tab of a window with several tabs, or zero. Explorer places the active tab first
+        /// in child Z order. With a single tab or a legacy window, matching the top-level HWND is
+        /// sufficient.</summary>
+        private static IntPtr ActiveTabOf(IntPtr topLevelHwnd)
+        {
+            var first = FirstTabOf(topLevelHwnd);
+            bool several = first != IntPtr.Zero &&
+                NativeMethods.FindWindowEx(topLevelHwnd, first, TabWindowClass, null) != IntPtr.Zero;
+            return several ? first : IntPtr.Zero;
+        }
+
         private static IntPtr BrowserWindowOf(object shellWindow)
         {
-            var services = shellWindow as IShellServiceProvider;
-            if (services == null) return IntPtr.Zero;
-
-            var service = TopLevelBrowserService;
-            var iid = typeof(IShellBrowser).GUID;
-            IShellBrowser browser = null;
+            var browser = BrowserOf(shellWindow);
+            if (browser == null) return IntPtr.Zero;
             try
             {
-                if (services.QueryService(ref service, ref iid, out browser) != 0 || browser == null)
-                    return IntPtr.Zero;
-
                 IntPtr hwnd;
                 return browser.GetWindow(out hwnd) == 0 ? hwnd : IntPtr.Zero;
             }
             finally { Release(browser); }
         }
 
+        // The browser object of a shell window, which is 1 tab where Explorer has tabs. Null when it has none.
+        private static IShellBrowser BrowserOf(object shellWindow)
+        {
+            var services = shellWindow as IShellServiceProvider;
+            if (services == null) return null;
+            var service = TopLevelBrowserService;
+            var iid = typeof(IShellBrowser).GUID;
+            IShellBrowser browser;
+            return services.QueryService(ref service, ref iid, out browser) == 0 ? browser : null;
+        }
+
         /// <summary>The folder currently shown in the Explorer window with this top-level HWND, or null.</summary>
         public static string GetCurrentPath(IntPtr topLevelHwnd)
         {
-            object shell = null, windows = null;
             try
             {
-                var shellType = Type.GetTypeFromProgID("Shell.Application");
-                if (shellType == null) return null;
-                shell = Activator.CreateInstance(shellType);
-                windows = Call(shell, "Windows");
-                if (windows == null) return null;
-
-                long target = topLevelHwnd.ToInt64();
-                int count = ToInt(Get(windows, "Count"));
-                for (int i = 0; i < count; i++)
-                {
-                    object w = null;
-                    try
-                    {
-                        w = Call(windows, "Item", i);
-                        if (w == null) continue;
-                        if (HwndOf(w) != target) continue;
-                        return PathOf(w);
-                    }
-                    catch { }
-                    finally { Release(w); }
-                }
-                return null;
+                string path = null;
+                Use(topLevelHwnd, ActiveTabOf(topLevelHwnd), w => (path = PathOf(w)) != null);
+                return path;
             }
             catch (Exception ex) { Log.Error("GetCurrentPath failed", ex); return null; }
-            finally
-            {
-                Release(windows);
-                Release(shell);
-            }
         }
 
         /// <summary>Read the folder path from a shell window, preferring the folder object and falling
@@ -245,22 +299,25 @@ namespace QuickPane.Interop
             return null;
         }
 
-        /// <summary>Open a folder in a brand new Explorer window (used by "Open in new window").</summary>
+        /// <summary>Open a folder in a new Explorer window. Returns at once.</summary>
         public static void OpenNewWindow(string path)
         {
-            try
+            WorkQueue.PostNavigation(() =>
             {
-                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                try
                 {
-                    FileName = "explorer.exe",
-                    Arguments = "\"" + path + "\"",
-                    UseShellExecute = true
-                });
-            }
-            catch (Exception ex)
-            {
-                Log.Event("navigate", "opening '" + path + "' in a new window failed", ex);
-            }
+                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                    {
+                        FileName = "explorer.exe",
+                        Arguments = "\"" + path + "\"",
+                        UseShellExecute = true
+                    });
+                }
+                catch (Exception ex)
+                {
+                    Log.Event("navigate", "opening '" + path + "' in a new window failed", ex);
+                }
+            });
         }
 
         // ---- late-bound COM helpers -----------------------------------------

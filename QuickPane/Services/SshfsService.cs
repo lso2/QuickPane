@@ -13,14 +13,18 @@ namespace QuickPane.Services
 {
     /// <summary>
     /// Mounts a saved SshProfile as a real Windows drive using SSHFS-Win (which requires WinFsp).
-    /// Each mount is one running sshfs.exe process; unmounting is stopping that process. Mount state
-    /// lives only for the app's lifetime, same as any other live connection, not persisted to disk.
+    /// Each mount is one running sshfs.exe process; unmounting is stopping that process. The list of
+    /// mounts is in memory only. It is keyed by the connection itself, and a connection can be renamed
+    /// while it is connected.
     /// </summary>
     public static class SshfsService
     {
-        public static event EventHandler MountStatusChanged;
+        /// <summary>Raised on the UI thread when a connection is made, ended, or lost.</summary>
+        public static event Action MountStatusChanged;
 
-        private static readonly Dictionary<string, Process> _mounts = new Dictionary<string, Process>(StringComparer.OrdinalIgnoreCase);
+        private const int MountWaitMs = 15000;
+        private static readonly object Gate = new object();
+        private static readonly Dictionary<SshProfile, Process> Mounts = new Dictionary<SshProfile, Process>();
 
         private static readonly string[] CandidatePaths =
         {
@@ -40,17 +44,35 @@ namespace QuickPane.Services
             return null;
         }
 
-        public static bool IsMounted(string profileName)
+        /// <summary>True while the sshfs process of this connection is running.</summary>
+        public static bool IsMounted(SshProfile profile)
         {
-            if (string.IsNullOrEmpty(profileName)) return false;
-            Process p;
-            if (!_mounts.TryGetValue(profileName, out p)) return false;
-            try
+            lock (Gate) return profile != null && Mounts.ContainsKey(profile);
+        }
+
+        private static void RaiseChanged()
+        {
+            WorkQueue.PostUI(() =>
             {
-                if (p.HasExited) { _mounts.Remove(profileName); return false; }
-                return true;
+                var h = MountStatusChanged;
+                if (h != null) h();
+            });
+        }
+
+        /// <summary>Hand running mounts over to the connections of a restored settings file, by name.</summary>
+        public static void Adopt(List<SshProfile> profiles)
+        {
+            if (profiles == null) return;
+            lock (Gate)
+            {
+                foreach (var old in new List<SshProfile>(Mounts.Keys))
+                {
+                    var same = profiles.Find(p => string.Equals(p.Name, old.Name, StringComparison.OrdinalIgnoreCase));
+                    if (same == null || ReferenceEquals(same, old)) continue;
+                    Mounts[same] = Mounts[old];
+                    Mounts.Remove(old);
+                }
             }
-            catch { _mounts.Remove(profileName); return false; }
         }
 
         /// <summary>Full path of the mounted drive root, e.g. "S:\", for use as a sidebar root path.</summary>
@@ -60,14 +82,25 @@ namespace QuickPane.Services
             return letter + @":\";
         }
 
-        /// <summary>Mount a profile. Returns null on success, or an error message for a status label.</summary>
-        public static string Mount(SshProfile profile)
+        /// <summary>Connect on a background thread. onFailed gets a message for the person, on the UI thread,
+        /// when the connection was not made.</summary>
+        public static void Connect(SshProfile profile, Action<string> onFailed)
+        {
+            WorkQueue.PostNetworkCheck(() =>
+            {
+                var problem = Mount(profile);
+                if (problem != null) WorkQueue.PostUI(() => onFailed(problem));
+            });
+        }
+
+        // Returns null when connected, or what went wrong.
+        private static string Mount(SshProfile profile)
         {
             var exe = TryFindSshfsExe();
             if (exe == null)
                 return "SSHFS-Win is not installed (needs WinFsp + SSHFS-Win from github.com/winfsp).";
 
-            if (IsMounted(profile.Name)) return null; // already connected
+            if (IsMounted(profile)) return null; // already connected
 
             var drive = DrivePath(profile).TrimEnd('\\');
             if (Directory.Exists(drive + @"\") || File.Exists(drive))
@@ -78,7 +111,9 @@ namespace QuickPane.Services
             if (profile.AuthMethod == "key" && string.IsNullOrWhiteSpace(profile.PrivateKeyPath))
                 return "Private key file is required for key authentication.";
 
-            var args = new List<string>();
+            // -f keeps sshfs in the process that was started. Without it sshfs may carry on in a copy of itself
+            // that this list does not know.
+            var args = new List<string> { "-f" };
             args.Add(profile.Username + "@" + profile.Hostname + ":" + (string.IsNullOrWhiteSpace(profile.RemotePath) ? "/" : profile.RemotePath));
             args.Add(drive);
             args.Add("-p"); args.Add(profile.Port.ToString());
@@ -92,6 +127,7 @@ namespace QuickPane.Services
             {
                 args.Add("-o"); args.Add("IdentityFile=" + profile.PrivateKeyPath);
             }
+            else { args.Add("-o"); args.Add("password_stdin"); }
 
             var psi = new ProcessStartInfo
             {
@@ -106,25 +142,47 @@ namespace QuickPane.Services
             try
             {
                 var proc = Process.Start(psi);
+                if (proc == null) return "sshfs did not start.";
                 if (profile.AuthMethod == "password" && !string.IsNullOrEmpty(profile.Password))
                 {
-                    // Best effort: sshfs.exe falls back to reading the password from stdin when it
-                    // cannot pop an interactive prompt. Key auth is more reliable and does not need this.
                     try { proc.StandardInput.WriteLine(profile.Password); proc.StandardInput.Flush(); } catch { }
                 }
-                _mounts[profile.Name] = proc;
-
-                System.Threading.Tasks.Task.Delay(3000).ContinueWith(t =>
-                {
-                    MountStatusChanged?.Invoke(null, EventArgs.Empty);
-                });
-                return null;
+                lock (Gate) Mounts[profile] = proc;
+                proc.EnableRaisingEvents = true;
+                proc.Exited += (s, e) => Forget(proc);
+                return WaitForDrive(proc, drive);
             }
             catch (Exception ex)
             {
                 Log.Error("sshfs mount", ex);
                 return "Mount failed: " + ex.Message;
             }
+        }
+
+        // The drive appears a moment after sshfs starts. A refused connection ends sshfs with an exit code.
+        private static string WaitForDrive(Process proc, string drive)
+        {
+            var waited = Stopwatch.StartNew();
+            while (waited.ElapsedMilliseconds < MountWaitMs)
+            {
+                if (proc.WaitForExit(200)) return "sshfs ended with exit code " + proc.ExitCode + " before " + drive + " appeared.";
+                if (!Directory.Exists(drive + @"\")) continue;
+                RaiseChanged();
+                return null;
+            }
+            RaiseChanged();
+            return drive + " did not appear within " + (MountWaitMs / 1000) + " seconds. sshfs is still running.";
+        }
+
+        // A lost connection ends the process too, and the pane shows the connection as disconnected.
+        private static void Forget(Process proc)
+        {
+            lock (Gate)
+            {
+                foreach (var key in new List<SshProfile>(Mounts.Keys))
+                    if (ReferenceEquals(Mounts[key], proc)) Mounts.Remove(key);
+            }
+            RaiseChanged();
         }
 
         /// <summary>Join arguments into one command line. .NET Framework exposes only the single
@@ -172,13 +230,16 @@ namespace QuickPane.Services
             return sb.ToString();
         }
 
+        /// <summary>Disconnect. The list is updated when the process has ended.</summary>
         public static void Unmount(SshProfile profile)
         {
-            Process p;
-            if (!_mounts.TryGetValue(profile.Name, out p)) return;
-            try { if (!p.HasExited) p.Kill(); } catch (Exception ex) { Log.Error("sshfs unmount", ex); }
-            _mounts.Remove(profile.Name);
-            MountStatusChanged?.Invoke(null, EventArgs.Empty);
+            Process proc;
+            lock (Gate) if (!Mounts.TryGetValue(profile, out proc)) return;
+            WorkQueue.PostNetworkCheck(() =>
+            {
+                try { if (!proc.HasExited) proc.Kill(); }
+                catch (Exception ex) { Log.Error("sshfs unmount", ex); }
+            });
         }
     }
 }

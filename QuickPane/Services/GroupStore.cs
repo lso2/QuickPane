@@ -1,357 +1,307 @@
 // GroupStore.cs
 // Purpose: loads the groups hierarchy (group folders, tab subfolders, .lnk pins) and rescans it when the disk changes.
-// Reason: loading, scanning and watching the groups folder is one responsibility; edits and cross-profile moves are separate files.
+// Reason: loading, scanning and watching the groups folder is one responsibility; edits, order and cross-profile moves are separate files.
 // Defines: GroupStore (owner of the partial set).
-// Set: GroupStore.cs, GroupStore.Edits.cs, GroupStore.Profiles.cs.
+// Set: GroupStore.cs, GroupStore.Edits.cs, GroupStore.Order.cs, GroupStore.Profiles.cs.
 // Doc: docs/notes/QuickPane/Services/GroupStore.cs.md
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Runtime.InteropServices;
 using System.Linq;
+using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using QuickPane.Models;
-using NM = QuickPane.Interop.NativeMethods;
 
 namespace QuickPane.Services
 {
     /// <summary>
-    /// Reads and writes the groups hierarchy. A group is a folder NN_Name. Inside it, each tab is a
-    /// subfolder TT_TabName, and a tab's pins are NNN_Name.lnk files in that subfolder. A legacy group
-    /// that still holds loose .lnk files is migrated to a single tab on first scan, so a one-tab group
-    /// looks exactly like a plain group while groups with several tabs show a tab row.
+    /// Reads the groups hierarchy. A group is a folder NN_Name. Inside it, each tab is a subfolder
+    /// NN_TabName, and a tab's pins are NNN_Name.lnk files in that subfolder.
+    ///
+    /// Scans and edits run on the groups thread, one at a time, and each holds the disk lock from start to
+    /// end. A scan never sees half of an edit.
     /// </summary>
     public sealed partial class GroupStore : IDisposable
     {
+        /// <summary>Raised on the UI thread when the groups, tabs, pins or active tabs are different from the
+        /// ones last reported.</summary>
         public event Action GroupsChanged;
 
+        /// <summary>The groups of the last scan. A scan replaces the list as a whole.</summary>
         public IReadOnlyList<PinnedGroup> Groups { get { return _groups; } }
 
+        /// <summary>The line of text a pane shows while the groups folder is being looked for or cannot be read. Null
+        /// while its groups are on screen.</summary>
+        public string Notice { get { return _notice; } }
+
+        private const int RescanDelayMs = 120;
+        private const int LongestRetryMs = 60000;
         private static readonly Regex Prefix = new Regex(@"^(\d+)_(.*)$", RegexOptions.Compiled);
 
         private readonly SettingsStore _settings;
-        private readonly Dictionary<string, int> _activeTabs = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-        private List<PinnedGroup> _groups = new List<PinnedGroup>();
+        private readonly object _disk = new object();   // held for a whole scan or edit
+        private readonly object _gate = new object();   // guards the fields below that the UI thread shares
+        private readonly LinkTargets _links = new LinkTargets();
+        private readonly Timer _rescan;
+        private volatile List<PinnedGroup> _groups = new List<PinnedGroup>();
+        private volatile string _notice;
+        private string _groupsOf;        // the folder _groups was read from, or null with a notice on screen
+        private string _reported = "";
+        private int _failedScans;
         private FileSystemWatcher _watcher;
-        private Timer _debounce;
-        private readonly object _gate = new object();
 
-        public GroupStore(SettingsStore settings) { _settings = settings; }
+        public GroupStore(SettingsStore settings)
+        {
+            _settings = settings;
+            _rescan = new Timer(_ => PostScan(Rescan), null, Timeout.Infinite, Timeout.Infinite);
+        }
 
-        public string Root { get { return _settings.ExpandedGroupsPath; } }
+        /// <summary>The groups folder of the active profile. A text in Settings that is not a path is returned as it is,
+        /// and no scan finds a folder there.</summary>
+        public string Root
+        {
+            get
+            {
+                var typed = _settings.ExpandedGroupsPath;
+                try { return Path.GetFullPath(typed).TrimEnd('\\'); }
+                catch (Exception ex) when (ex is ArgumentException || ex is NotSupportedException || ex is PathTooLongException) { return typed; }
+            }
+        }
 
+        /// <summary>Read the groups for the first time, and follow the folder from then on. The folder can be on a
+        /// share that does not answer, and this returns before it is read.</summary>
         public void Start()
         {
-            ScanOnce();
-            SeedDefaultsIfEmpty();
-            InstallWatcher();
+            ShowLooking();
+            PostScan(() =>
+            {
+                lock (_disk)
+                {
+                    if (Scan() && _groups.Count == 0) { SeedDefaults(); Scan(); }
+                }
+                Report();
+                InstallWatcher();
+            });
         }
 
+        /// <summary>Read the groups folder of the active profile again, after a profile switch or on
+        /// request.</summary>
         public void Reload()
         {
-            InstallWatcher();
-            ScanOnce();
-            RaiseChanged();
-        }
-
-        // GroupsChanged always fires on the UI thread, because scans can complete on the
-        // FileSystemWatcher debounce (worker) and every subscriber is a WPF control.
-        private void RaiseChanged()
-        {
-            WorkQueue.PostUI(() => { GroupsChanged?.Invoke(); });
-        }
-
-        private void SeedDefaultsIfEmpty()
-        {
-            try
+            ShowLooking();
+            PostScan(() =>
             {
-                if (_groups.Count > 0) return;
-                var group = CreateGroup("Library");
-                if (group == null) return;
+                InstallWatcher();
+                Rescan();
+            });
+        }
 
-                // First tab is "Library", created with the group.
-                var library = group.Tabs.FirstOrDefault();
-                if (library != null)
-                {
-                    AddPin(library, Folder(Environment.SpecialFolder.DesktopDirectory));
-                    AddPin(library, Down(Profile(), "Downloads"));
-                    AddPin(library, Folder(Environment.SpecialFolder.MyDocuments));
-                    AddPin(library, Folder(Environment.SpecialFolder.MyPictures));
-                    AddPin(library, Folder(Environment.SpecialFolder.MyMusic));
-                    AddPin(library, Folder(Environment.SpecialFolder.MyVideos));
-                }
+        /// <summary>Read the groups without following the folder, for the pin window. GroupsChanged is raised when they
+        /// are read, and before that when the folder has to be looked for.</summary>
+        public void ReadOnce()
+        {
+            ShowLooking();
+            PostScan(Rescan);
+        }
 
-                var system = AddTab(group, "System");
-                if (system != null)
+        /// <summary>Read a groups folder that was out of reach again, after a drive was added.</summary>
+        public void LookAgain()
+        {
+            if (_failedScans > 0) ScanAfter(0);
+        }
+
+        // A folder on a share or a removable drive can take a while to be found. The groups of the profile before are
+        // taken off the screen until then.
+        private void ShowLooking()
+        {
+            var root = Root;
+            if (PathStatus.IsLocalDisk(root)) return;
+            lock (_gate)
+            {
+                if (_groupsOf == root) return;
+                ShowNotice("Looking for " + root + "...");
+            }
+            Report();
+        }
+
+        // Called with _gate held.
+        private void ShowNotice(string notice)
+        {
+            _groups = new List<PinnedGroup>();
+            _groupsOf = null;
+            _notice = notice;
+        }
+
+        // Run work that starts with a scan of the active groups folder.
+        private void PostScan(Action scan)
+        {
+            var root = Root;
+            PostWhenFound(root, found =>
+            {
+                if (root != Root) return; // another profile is active now, and its scan has been asked for
+                if (found) { scan(); return; }
+                OutOfReach(root, "it was not found.");
+                Report();
+                InstallWatcher();
+            });
+        }
+
+        // Run work on the groups thread that reads a groups folder. A folder that is not on one of this PC's own disks
+        // is looked for first, on the threads that wait for servers, and the groups thread stays free in the
+        // meantime. A folder that does not exist yet counts as found when its share or drive is.
+        private static void PostWhenFound(string root, Action<bool> work)
+        {
+            if (PathStatus.IsLocalDisk(root)) { WorkQueue.PostGroups(() => work(true)); return; }
+            PathStatus.AfterCheck(root, there =>
+            {
+                var volume = there ? null : VolumeOf(root);
+                if (string.IsNullOrEmpty(volume)) WorkQueue.PostGroups(() => work(there));
+                else PathStatus.AfterCheck(volume, found => WorkQueue.PostGroups(() => work(found)));
+            });
+        }
+
+        // The share or drive of a folder, or nothing for a text that is not a full path.
+        private static string VolumeOf(string folder)
+        {
+            try { return Path.GetPathRoot(folder); }
+            catch (ArgumentException) { return null; }
+        }
+
+        private void Rescan()
+        {
+            bool wasOutOfReach = _failedScans > 0;
+            lock (_disk) Scan();
+            Report();
+            // The watcher ends when the folder goes out of reach.
+            if (wasOutOfReach && _failedScans == 0) InstallWatcher();
+        }
+
+        // Tell the panes when something they show is different from the last time they were told.
+        private void Report()
+        {
+            lock (_gate)
+            {
+                var now = _notice + "\n" + Describe(_groups);
+                if (now == _reported) return;
+                _reported = now;
+            }
+            WorkQueue.PostUI(() =>
+            {
+                var h = GroupsChanged;
+                if (h != null) h();
+            });
+        }
+
+        // Everything a pane draws from a scan, in one string.
+        private static string Describe(List<PinnedGroup> groups)
+        {
+            var sb = new StringBuilder();
+            foreach (var g in groups)
+            {
+                sb.Append(g.FolderPath).Append('|').Append(g.ActiveTab).Append('\n');
+                foreach (var t in g.Tabs)
                 {
-                    AddPin(system, Profile());
-                    AddPin(system, "C:\\");
-                    AddPin(system, Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles));
-                    AddPin(system, Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86));
-                    AddPin(system, Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData));
+                    sb.Append(t.FolderPath).Append('\n');
+                    foreach (var p in t.Items) sb.Append(p.LinkPath).Append('|').Append(p.TargetPath).Append('\n');
                 }
             }
-            catch (Exception ex) { Log.Error("seed defaults failed", ex); }
+            return sb.ToString();
         }
-
-        private static string Profile() { return Environment.GetFolderPath(Environment.SpecialFolder.UserProfile); }
-        private static string Folder(Environment.SpecialFolder f) { return Environment.GetFolderPath(f); }
-        private static string Down(string b, string s) { try { return string.IsNullOrEmpty(b) ? null : Path.Combine(b, s); } catch { return null; } }
 
         // ---- scanning --------------------------------------------------------
 
-        private readonly object _scanLock = new object();
-
-        public void ScanOnce()
+        // False when the folder could not be read.
+        private bool Scan()
         {
-            // Serialize scans: they can run from the UI (mutations) and the watcher debounce
-            // (worker) at the same time, and Materialize/recovery move things on disk.
-            lock (_scanLock) { ScanCore(); }
+            var root = Root;
+            List<PinnedGroup> found;
+            try { found = ReadGroups(root); }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+            {
+                OutOfReach(root, ex.Message);
+                return false;
+            }
+            if (root != Root) return false; // another profile became active during the scan, and its own one follows
+            _failedScans = 0;
+            lock (_gate)
+            {
+                foreach (var g in found) g.ActiveTab = ActiveIndex(g);
+                _groups = found;
+                _groupsOf = root;
+                _notice = null;
+            }
+            return true;
         }
 
-        private void ScanCore()
+        // Another scan follows, after a wait that gets longer. Groups of this folder that are on screen stay there.
+        private void OutOfReach(string root, string why)
         {
-            var result = new List<PinnedGroup>();
-            try
+            if (++_failedScans == 1) Log.Info("reading the groups folder \"" + root + "\" failed: " + why);
+            ScanAfter(Math.Min(LongestRetryMs, 500 * _failedScans * _failedScans));
+            lock (_gate)
             {
-                var root = Root;
-                Directory.CreateDirectory(root);
-                RecoverTemps(root);
-
-                foreach (var dir in Directory.GetDirectories(root))
-                {
-                    int order; string name;
-                    Split(Path.GetFileName(dir), out order, out name);
-                    var group = new PinnedGroup { Name = name, FolderPath = dir, Order = order };
-
-                    var subdirs = Directory.GetDirectories(dir);
-                    var loose = Directory.GetFiles(dir, "*.lnk");
-
-                    if (subdirs.Length == 0 && loose.Length > 0)
-                    {
-                        Materialize(dir, name, loose);          // legacy -> single tab
-                        subdirs = Directory.GetDirectories(dir);
-                        loose = new string[0];
-                    }
-
-                    if (subdirs.Length == 0)
-                    {
-                        // Empty group: present one implicit tab pointing at the group folder.
-                        group.Tabs.Add(new PinnedTab { Name = name, FolderPath = dir, Order = 0 });
-                    }
-                    else
-                    {
-                        foreach (var sub in subdirs)
-                        {
-                            int torder; string tname;
-                            Split(Path.GetFileName(sub), out torder, out tname);
-                            var tab = new PinnedTab { Name = tname, FolderPath = sub, Order = torder };
-                            LoadPins(sub, tab);
-                            group.Tabs.Add(tab);
-                        }
-                        group.Tabs = group.Tabs.OrderBy(t => t.Order)
-                            .ThenBy(t => t.Name, StringComparer.CurrentCultureIgnoreCase).ToList();
-
-                        if (loose.Length > 0)
-                        {
-                            // Loose files alongside tabs: fold them into a new leading tab.
-                            Materialize(dir, name, loose);
-                            // simplest: rescan this group next pass; for now skip the loose set
-                        }
-                    }
-
-                    int active;
-                    _activeTabs.TryGetValue(dir, out active);
-                    group.ActiveTab = Math.Max(0, Math.Min(active, group.Tabs.Count - 1));
-                    result.Add(group);
-                }
-
-                result = result.OrderBy(g => g.Order)
-                    .ThenBy(g => g.Name, StringComparer.CurrentCultureIgnoreCase).ToList();
-            }
-            catch (Exception ex) { Log.Error("ScanOnce failed", ex); }
-
-            lock (_gate) { _groups = result; }
-        }
-
-        private static void LoadPins(string tabDir, PinnedTab tab)
-        {
-            foreach (var lnk in Directory.GetFiles(tabDir, "*.lnk"))
-            {
-                int o; string disp;
-                Split(Path.GetFileNameWithoutExtension(lnk), out o, out disp);
-                bool? storedIsFile;
-                var target = ShellLink.ResolveTarget(lnk, out storedIsFile) ?? string.Empty;
-                if (target.Length > 0 && storedIsFile.HasValue) PathStatus.SeedKind(target, storedIsFile.Value);
-                // Existence and file-vs-folder come from the background probe cache, never from a
-                // direct disk hit here: scans run on the UI thread after mutations, and probing a
-                // dead network target inline froze the input queue shared with Explorer.
-                bool exists = target.Length > 0 && PathStatus.IsAlive(target);
-                bool isFile = target.Length > 0 && PathStatus.IsFile(target);
-                tab.Items.Add(new PinnedFolder { DisplayName = disp, TargetPath = target, LinkPath = lnk, Order = o, Exists = exists, IsFile = isFile });
-            }
-            tab.Items = tab.Items.OrderBy(i => i.Order)
-                .ThenBy(i => i.DisplayName, StringComparer.CurrentCultureIgnoreCase).ToList();
-        }
-
-        // Bring back anything stranded under a temp name by a reorder that died halfway (crash,
-        // locked folder, antivirus). Recovered entries sort to the end but keep their contents.
-        private static void RecoverTemps(string root)
-        {
-            try
-            {
-                foreach (var dir in Directory.GetDirectories(root, "~ord~*"))
-                    TryRename(dir, Path.Combine(root, "99_Recovered"), isDir: true);
-                foreach (var group in Directory.GetDirectories(root))
-                {
-                    foreach (var sub in Directory.GetDirectories(group, "~ord~*"))
-                        TryRename(sub, Path.Combine(group, "99_Recovered"), isDir: true);
-                    foreach (var tabDir in Directory.GetDirectories(group))
-                    {
-                        foreach (var f in Directory.GetFiles(tabDir, "~ord~*.lnk"))
-                            TryRename(f, Path.Combine(tabDir, "999_Recovered.lnk"), isDir: false);
-                        foreach (var f in Directory.GetFiles(tabDir, "~new~*.lnk"))
-                            TryRename(f, Path.Combine(tabDir, "999_Recovered.lnk"), isDir: false);
-                    }
-                }
-            }
-            catch (Exception ex) { Log.Error("recover temps", ex); }
-        }
-
-        private static void TryRename(string src, string destBase, bool isDir)
-        {
-            try
-            {
-                string dest = destBase;
-                int n = 1;
-                string dir = Path.GetDirectoryName(destBase);
-                string name = Path.GetFileNameWithoutExtension(destBase);
-                string ext = Path.GetExtension(destBase);
-                while (isDir ? Directory.Exists(dest) : File.Exists(dest))
-                    dest = Path.Combine(dir, name + " (" + (++n) + ")" + ext);
-                if (isDir) Directory.Move(src, dest); else File.Move(src, dest);
-                Log.Info("recovered stranded temp '" + src + "' -> '" + dest + "'");
-            }
-            catch (Exception ex) { Log.Error("recover temp '" + src + "'", ex); }
-        }
-
-        private static void Materialize(string groupDir, string name, string[] looseLnks)
-        {
-            try
-            {
-                var tabDir = Path.Combine(groupDir, "01_" + (string.IsNullOrWhiteSpace(name) ? "Main" : name));
-                Directory.CreateDirectory(tabDir);
-                foreach (var lnk in looseLnks)
-                {
-                    var dest = Path.Combine(tabDir, Path.GetFileName(lnk));
-                    if (!File.Exists(dest)) File.Move(lnk, dest);
-                }
-            }
-            catch (Exception ex) { Log.Error("materialize failed", ex); }
-        }
-
-        // Two-phase rename used by every reorder: move to temp names, then to final names. If any
-        // step throws (locked folder, antivirus hold), roll the temps back so nothing is left
-        // stranded under a ~ord~ name. ScanCore's RecoverTemps is the second net for a hard crash.
-        private static void TwoPhaseRename(List<Tuple<string, string, string>> plan, bool isDir)
-        {
-            var done = new List<Tuple<string, string, string>>(); // original -> temp completed
-            try
-            {
-                foreach (var step in plan)
-                {
-                    if (isDir ? !Directory.Exists(step.Item1) : !File.Exists(step.Item1)) continue;
-                    if (isDir) Directory.Move(step.Item1, step.Item2); else File.Move(step.Item1, step.Item2);
-                    done.Add(step);
-                }
-                foreach (var step in done)
-                {
-                    if (isDir) Directory.Move(step.Item2, step.Item3); else File.Move(step.Item2, step.Item3);
-                }
-            }
-            catch
-            {
-                // Put whatever is still sitting at a temp name back where it came from.
-                foreach (var step in done)
-                {
-                    try
-                    {
-                        if (isDir ? Directory.Exists(step.Item2) : File.Exists(step.Item2))
-                        {
-                            if (isDir) Directory.Move(step.Item2, step.Item1); else File.Move(step.Item2, step.Item1);
-                        }
-                    }
-                    catch { /* recovery of stragglers happens in RecoverTemps */ }
-                }
-                throw;
+                if (_groupsOf != root) ShowNotice(root + " cannot be read.");
             }
         }
 
-        // ---- helpers ---------------------------------------------------------
-        private bool IsGroupFolder(string path)
+        private List<PinnedGroup> ReadGroups(string root)
         {
-            try { return string.Equals(Path.GetDirectoryName(path), Root.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase); }
-            catch { return false; }
-        }
+            int seen;
+            lock (_gate) seen = _renames.Count;
 
-        private int NextGroupOrder()
-        {
-            int max = 0; foreach (var g in _groups) if (g.Order > max && g.Order != int.MaxValue) max = g.Order; return max + 1;
-        }
-
-        private static int NextTabOrder(string groupDir)
-        {
-            int max = 0;
-            foreach (var sub in Directory.GetDirectories(groupDir))
+            var groups = new List<PinnedGroup>();
+            foreach (var dir in Directory.CreateDirectory(root).GetDirectories())
             {
-                int o; string n; Split(Path.GetFileName(sub), out o, out n);
-                if (o != int.MaxValue && o > max) max = o;
+                int order; string name;
+                Split(dir.Name, out order, out name);
+                CollectLoosePins(dir, name);
+
+                var group = new PinnedGroup { Name = name, FolderPath = dir.FullName, Order = order, RenamesSeen = seen };
+                foreach (var sub in dir.GetDirectories()) group.Tabs.Add(ReadTab(sub, seen));
+                group.Tabs = group.Tabs.OrderBy(t => t.Order).ThenBy(t => t.Name, StringComparer.CurrentCultureIgnoreCase).ToList();
+
+                // An empty group folder shows 1 empty tab with the group's name. Its first pin makes the tab folder.
+                if (group.Tabs.Count == 0)
+                    group.Tabs.Add(new PinnedTab { Name = name, FolderPath = dir.FullName, IsGroupFolder = true, RenamesSeen = seen });
+                groups.Add(group);
             }
-            return max + 1;
+            return groups.OrderBy(g => g.Order).ThenBy(g => g.Name, StringComparer.CurrentCultureIgnoreCase).ToList();
         }
 
-        private static int NextPinOrder(string tabDir)
+        private PinnedTab ReadTab(DirectoryInfo dir, int seen)
         {
-            int max = 0;
-            foreach (var lnk in Directory.GetFiles(tabDir, "*.lnk"))
+            int order; string name;
+            Split(dir.Name, out order, out name);
+            var tab = new PinnedTab { Name = name, FolderPath = dir.FullName, Order = order, RenamesSeen = seen };
+            foreach (var link in dir.GetFiles("*.lnk"))
             {
-                int o; string n; Split(Path.GetFileNameWithoutExtension(lnk), out o, out n);
-                if (o != int.MaxValue && o > max) max = o;
+                bool? isFile;
+                var target = _links.Of(link, out isFile);
+                Split(Path.GetFileNameWithoutExtension(link.Name), out order, out name);
+                tab.Items.Add(new PinnedFolder { DisplayName = name, TargetPath = target, LinkPath = link.FullName, Order = order, RenamesSeen = seen });
+
+                // Whether the target is there is checked in the background, and the rows are drawn from that answer.
+                if (target.Length == 0) continue;
+                if (isFile.HasValue) PathStatus.SeedKind(target, isFile.Value);
+                PathStatus.Touch(target);
             }
-            return max + 1;
+            tab.Items = tab.Items.OrderBy(i => i.Order).ThenBy(i => i.DisplayName, StringComparer.CurrentCultureIgnoreCase).ToList();
+            return tab;
         }
 
-        private static string UniqueDir(string parent, int order, string name)
+        // Shortcuts put straight into a group folder, by hand or by an early version, go into a tab.
+        private void CollectLoosePins(DirectoryInfo group, string name)
         {
-            name = Sanitize(name);
-            var baseName = order.ToString("00") + "_" + name;
-            var path = Path.Combine(parent, baseName);
-            int n = 1;
-            while (Directory.Exists(path)) path = Path.Combine(parent, baseName + " (" + (++n) + ")");
-            return path;
-        }
-
-        private static string UniqueLink(string folder, int order, string leaf)
-        {
-            leaf = Sanitize(leaf);
-            var baseName = order.ToString("000") + "_" + leaf;
-            var path = Path.Combine(folder, baseName + ".lnk");
-            int n = 1;
-            while (File.Exists(path)) path = Path.Combine(folder, baseName + " (" + (++n) + ").lnk");
-            return path;
-        }
-
-        private static string SafeLeaf(string targetPath)
-        {
-            try
+            var loose = group.GetFiles("*.lnk");
+            if (loose.Length == 0) return;
+            var tab = Path.Combine(group.FullName, "01_" + (string.IsNullOrWhiteSpace(name) ? "Main" : name));
+            Directory.CreateDirectory(tab);
+            foreach (var link in loose)
             {
-                var trimmed = targetPath.TrimEnd('\\', '/');
-                var leaf = Path.GetFileName(trimmed);
-                if (string.IsNullOrEmpty(leaf)) leaf = trimmed;
-                return string.IsNullOrEmpty(leaf) ? "Folder" : leaf;
+                var to = Path.Combine(tab, link.Name);
+                if (!File.Exists(to)) Rename(link.FullName, to);
             }
-            catch { return "Folder"; }
         }
 
         private static void Split(string raw, out int order, out string name)
@@ -361,51 +311,74 @@ namespace QuickPane.Services
             order = int.MaxValue; name = raw;
         }
 
-        private static string Sanitize(string name)
-        {
-            if (name == null) return null;
-            foreach (var c in Path.GetInvalidFileNameChars()) name = name.Replace(c.ToString(), string.Empty);
-            return name.Trim();
-        }
+        // ---- first run -------------------------------------------------------
 
-        private void Try(Action action)
+        private void SeedDefaults()
         {
-            try { action(); ScanOnce(); RaiseChanged(); }
-            catch (Exception ex) { Log.Error("group mutation failed", ex); }
+            try
+            {
+                var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                var group = NewFolder(Root, "Library");
+                WritePins(NewFolder(group, "Library"), PreparePins(new[]
+                {
+                    Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
+                    Path.Combine(home, "Downloads"),
+                    Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
+                    Environment.GetFolderPath(Environment.SpecialFolder.MyPictures),
+                    Environment.GetFolderPath(Environment.SpecialFolder.MyMusic),
+                    Environment.GetFolderPath(Environment.SpecialFolder.MyVideos)
+                }), null);
+                WritePins(NewFolder(group, "System"), PreparePins(new[]
+                {
+                    home,
+                    "C:\\",
+                    Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                    Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
+                    Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData)
+                }), null);
+            }
+            catch (Exception ex) { Log.Error("seed defaults failed", ex); }
         }
 
         // ---- watcher ---------------------------------------------------------
+
         private void InstallWatcher()
         {
             try
             {
-                _watcher?.Dispose();
+                if (_watcher != null) _watcher.Dispose();
+                _watcher = null;
+                if (_failedScans > 0) return; // the scan that reads the folder again puts it in place
                 Directory.CreateDirectory(Root);
                 _watcher = new FileSystemWatcher(Root)
                 {
                     IncludeSubdirectories = true,
                     NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite
                 };
-                _watcher.Created += OnFsEvent; _watcher.Deleted += OnFsEvent;
-                _watcher.Renamed += OnFsEvent; _watcher.Changed += OnFsEvent;
+                _watcher.Created += (s, e) => ScanSoon();
+                _watcher.Deleted += (s, e) => ScanSoon();
+                _watcher.Renamed += (s, e) => ScanSoon();
+                _watcher.Changed += (s, e) => ScanSoon();
+                // Too many changes at once, or the folder itself was replaced. The watcher stops after this.
+                _watcher.Error += (s, e) => Reload();
                 _watcher.EnableRaisingEvents = true;
             }
             catch (Exception ex) { Log.Error("group watcher install failed", ex); }
         }
 
-        private void OnFsEvent(object sender, FileSystemEventArgs e)
+        // A run of file events turns into one scan.
+        private void ScanSoon() { ScanAfter(RescanDelayMs); }
+
+        private void ScanAfter(int ms)
         {
-            // Scan on the worker, not on the watcher's threadpool callback, so the timer thread is
-            // never tied up by a slow disk and the scan is serialized with everything else.
-            if (_debounce == null)
-                _debounce = new Timer(_ => WorkQueue.Post(() => { ScanOnce(); RaiseChanged(); }), null, Timeout.Infinite, Timeout.Infinite);
-            _debounce.Change(250, Timeout.Infinite);
+            try { _rescan.Change(ms, Timeout.Infinite); }
+            catch (ObjectDisposedException) { }
         }
 
         public void Dispose()
         {
-            try { _watcher?.Dispose(); } catch { }
-            try { _debounce?.Dispose(); } catch { }
+            if (_watcher != null) _watcher.Dispose();
+            _rescan.Dispose();
         }
     }
 }

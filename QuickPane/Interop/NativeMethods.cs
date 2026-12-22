@@ -68,6 +68,27 @@ namespace QuickPane.Interop
         public static extern IntPtr SendMessageTimeout(IntPtr hWnd, int Msg, IntPtr wParam, IntPtr lParam,
             uint fuFlags, uint uTimeout, out IntPtr lpdwResult);
 
+        [DllImport("user32.dll")]
+        public static extern bool PostMessage(IntPtr hWnd, int Msg, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        public static extern bool IsChild(IntPtr hWndParent, IntPtr hWnd);
+
+        public const int WM_LBUTTONDOWN = 0x0201;
+        public const int WM_LBUTTONUP = 0x0202;
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct MINMAXINFO
+        {
+            public POINT Reserved, MaxSize, MaxPosition, MinTrackSize, MaxTrackSize;
+        }
+
+        public const int WM_GETMINMAXINFO = 0x0024;
+
+        [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", SetLastError = true)]
+        public static extern IntPtr SendMessageTimeoutMinMax(IntPtr hWnd, int Msg, IntPtr wParam, ref MINMAXINFO lParam,
+            uint fuFlags, uint uTimeout, out IntPtr lpdwResult);
+
         public const uint SMTO_NORMAL = 0x0000;
         public const uint SMTO_ABORTIFHUNG = 0x0002;
 
@@ -155,6 +176,19 @@ namespace QuickPane.Interop
         [DllImport("user32.dll")]
         public static extern bool GetCursorPos(out POINT lpPoint);
 
+        [DllImport("user32.dll")]
+        public static extern bool GetGUIThreadInfo(uint idThread, ref GUITHREADINFO info);
+
+        public const int GUI_INMOVESIZE = 0x0002;
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct GUITHREADINFO
+        {
+            public int cbSize, flags;
+            public IntPtr hwndActive, hwndFocus, hwndCapture, hwndMenuOwner, hwndMoveSize, hwndCaret;
+            public RECT rcCaret;
+        }
+
         // ---- shell icon extraction ----
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
         public struct SHFILEINFO
@@ -194,6 +228,7 @@ namespace QuickPane.Interop
         [DllImport("shell32.dll", EntryPoint = "ILFree")]
         public static extern void ILFreePidl(IntPtr pidl);
 
+        public const int CSIDL_DESKTOP = 0x0000;   // the root of the shell's folder tree
         public const int CSIDL_DRIVES  = 0x0011;   // This PC
         public const int CSIDL_NETWORK = 0x0012;
 
@@ -223,6 +258,53 @@ namespace QuickPane.Interop
         public const ushort FOF_SILENT = 0x0004;
         public const ushort FOF_NOCONFIRMMKDIR = 0x0200;
 
+        /// <summary>Rename a file or folder in one step. A change of capitals alone works, and an existing
+        /// destination makes it fail.</summary>
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern bool MoveFileExW(string from, string to, uint flags);
+
+        /// <summary>Explorer's own name order, in which "file 2" comes before "file 10".</summary>
+        [DllImport("shlwapi.dll", CharSet = CharSet.Unicode)]
+        public static extern int StrCmpLogicalW(string a, string b);
+
+        // ---- shell change notices ----
+        [StructLayout(LayoutKind.Sequential)]
+        public struct SHChangeNotifyEntry
+        {
+            public IntPtr pidl;
+            [MarshalAs(UnmanagedType.Bool)] public bool fRecursive;
+        }
+
+        [DllImport("shell32.dll")]
+        public static extern uint SHChangeNotifyRegister(IntPtr hwnd, int fSources, int fEvents, uint wMsg,
+            int cEntries, ref SHChangeNotifyEntry pshcne);
+
+        [DllImport("shell32.dll")]
+        public static extern bool SHChangeNotifyDeregister(uint id);
+
+        [DllImport("shell32.dll")]
+        public static extern IntPtr SHChangeNotification_Lock(IntPtr hChange, uint processId, out IntPtr pidls, out int eventCode);
+
+        [DllImport("shell32.dll")]
+        public static extern bool SHChangeNotification_Unlock(IntPtr hLock);
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        public static extern bool SHGetPathFromIDListEx(IntPtr pidl, StringBuilder path, int chars, int options);
+
+        [DllImport("shell32.dll")]
+        public static extern IntPtr ILClone(IntPtr pidl);
+
+        public const int SHCNRF_ShellLevel = 0x0002;
+        public const int SHCNRF_NewDelivery = 0x8000;
+        public const int SHCNE_MKDIR = 0x00000008;
+        public const int SHCNE_RMDIR = 0x00000010;
+        public const int SHCNE_MEDIAINSERTED = 0x00000020;
+        public const int SHCNE_MEDIAREMOVED = 0x00000040;
+        public const int SHCNE_DRIVEREMOVED = 0x00000080;
+        public const int SHCNE_DRIVEADD = 0x00000100;
+        public const int SHCNE_UPDATEDIR = 0x00001000;
+        public const int SHCNE_RENAMEFOLDER = 0x00020000;
+
         // ---- parenting / positioning ----
         [DllImport("user32.dll", SetLastError = true)]
         public static extern IntPtr SetParent(IntPtr hWndChild, IntPtr hWndNewParent);
@@ -239,10 +321,20 @@ namespace QuickPane.Interop
         [DllImport("user32.dll")]
         public static extern bool RedrawWindow(IntPtr hWnd, IntPtr lprcUpdate, IntPtr hrgnUpdate, uint flags);
 
+        [DllImport("user32.dll")]
+        public static extern bool RedrawWindow(IntPtr hWnd, ref RECT lprcUpdate, IntPtr hrgnUpdate, uint flags);
+
         public const uint RDW_INVALIDATE = 0x0001;
         public const uint RDW_ERASE = 0x0004;
+        public const uint RDW_NOCHILDREN = 0x0040;
         public const uint RDW_ALLCHILDREN = 0x0080;
         public const uint RDW_UPDATENOW = 0x0100;
+        public const uint RDW_FRAME = 0x0400;
+        public const int WM_SETREDRAW = 0x000B;
+
+        public const int WM_NCHITTEST = 0x0084;
+        public const int HTLEFT = 10;          // the borders that size a window are 10 to 17
+        public const int HTBOTTOMRIGHT = 17;
 
         [DllImport("user32.dll")]
         public static extern bool IsIconic(IntPtr hWnd);
@@ -334,6 +426,9 @@ namespace QuickPane.Interop
         public const long WS_POPUP = unchecked((long)0x80000000L);
         public const long WS_EX_COMPOSITED = 0x02000000L; // double-buffers the child, kills tear/flicker
         public const long WS_EX_NOACTIVATE = 0x08000000L;
+        // Without this style, Windows tells the parent window about each child made, clicked or closed, and waits
+        // for the parent to answer.
+        public const long WS_EX_NOPARENTNOTIFY = 0x00000004L;
         public const long WS_EX_TOOLWINDOW = 0x00000080L;
 
         public const uint SWP_NOSIZE = 0x0001;
@@ -359,6 +454,9 @@ namespace QuickPane.Interop
         public const uint EVENT_OBJECT_LOCATIONCHANGE = 0x800B;
         public const uint EVENT_OBJECT_NAMECHANGE = 0x800C;
         public const uint EVENT_SYSTEM_FOREGROUND = 0x0003;
+        public const uint EVENT_SYSTEM_CAPTURESTART = 0x0008;   // CAPTUREEND is 0x0009
+        public const uint EVENT_SYSTEM_MOVESIZESTART = 0x000A;
+        public const uint EVENT_SYSTEM_MOVESIZEEND = 0x000B;
 
         // ---- which program owns a window ----
         [DllImport("kernel32.dll", SetLastError = true)]
@@ -433,6 +531,29 @@ namespace QuickPane.Interop
         public const int SM_CYSCREEN = 1;
         public const uint SPI_GETWORKAREA = 0x0030;
 
+        // ---- contrast themes ----
+        [StructLayout(LayoutKind.Sequential)]
+        public struct HIGHCONTRAST
+        {
+            public int cbSize;
+            public uint dwFlags;
+            public IntPtr lpszDefaultScheme;
+        }
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool SystemParametersInfo(uint uiAction, uint uiParam, ref HIGHCONTRAST pvParam, uint fWinIni);
+
+        [DllImport("user32.dll")]
+        public static extern uint GetSysColor(int nIndex);
+
+        public const uint SPI_GETHIGHCONTRAST = 0x0042;
+        public const uint HCF_HIGHCONTRASTON = 0x1;
+        public const int COLOR_WINDOW = 5;
+        public const int COLOR_WINDOWTEXT = 8;
+        public const int COLOR_HIGHLIGHT = 13;
+        public const int COLOR_HIGHLIGHTTEXT = 14;
+        public const int COLOR_GRAYTEXT = 17;
+
         public const uint ABM_NEW = 0x0;
         public const uint ABM_REMOVE = 0x1;
         public const uint ABM_QUERYPOS = 0x2;
@@ -472,6 +593,9 @@ namespace QuickPane.Interop
         [DllImport("user32.dll")]
         private static extern uint GetDpiForWindow(IntPtr hwnd);
 
+        [DllImport("shcore.dll")]
+        private static extern int GetDpiForMonitor(IntPtr monitor, int kind, out uint dpiX, out uint dpiY);
+
         [DllImport("gdi32.dll")]
         private static extern int GetDeviceCaps(IntPtr hdc, int nIndex);
 
@@ -482,6 +606,14 @@ namespace QuickPane.Interop
         private static extern int ReleaseDC(IntPtr hwnd, IntPtr hdc);
 
         private const int LOGPIXELSX = 88;
+
+        /// <summary>Full bounds of the monitor holding hwnd.</summary>
+        public static RECT MonitorAreaFor(IntPtr hwnd)
+        {
+            var mi = new MONITORINFO { cbSize = Marshal.SizeOf(typeof(MONITORINFO)) };
+            GetMonitorInfo(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), ref mi);
+            return mi.rcMonitor;
+        }
 
         /// <summary>Work area of the monitor holding hwnd, falling back to the primary screen. Work area
         /// rather than full bounds, so a placement never lands under the taskbar.</summary>
@@ -497,6 +629,23 @@ namespace QuickPane.Interop
             wa.Right = GetSystemMetrics(SM_CXSCREEN);
             wa.Bottom = GetSystemMetrics(SM_CYSCREEN);
             return wa;
+        }
+
+        /// <summary>Pixels per inch of the monitor a window is on, or 0 when Windows does not say.</summary>
+        public static int MonitorDpi(IntPtr hwnd)
+        {
+            uint x, y;
+            IntPtr monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            return GetDpiForMonitor(monitor, 0, out x, out y) == 0 ? (int)x : 0;
+        }
+
+        /// <summary>How many screen pixels 1 pixel of a window takes. Windows enlarges the windows of an app that
+        /// does not scale itself, and sizes in messages to and from it are in its own, smaller pixels.</summary>
+        public static double ScaleOf(IntPtr hwnd)
+        {
+            uint own = GetDpiForWindow(hwnd);
+            int monitor = MonitorDpi(hwnd);
+            return own == 0 || monitor == 0 ? 1 : (double)monitor / own;
         }
 
         /// <summary>Pixels per inch of the monitor holding hwnd. GetDpiForWindow needs Windows 10, so

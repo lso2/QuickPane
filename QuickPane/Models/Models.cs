@@ -1,8 +1,17 @@
+// Models.cs
+// Purpose: the data the app works with: pins, tabs, groups, sections, profiles, SSH connections and the settings file.
+// Reason: every service and view shares these types.
+// Defines: PinnedFolder, PinnedTab, PinnedGroup, SectionSetting, Profile, SshProfile, AppSettings.
+// Doc: docs/notes/QuickPane/Models/Models.cs.md
 using System.Collections.Generic;
 using System.Runtime.Serialization;
 
 namespace QuickPane.Models
 {
+    // Pins, tabs and groups are read from disk as a set and are not changed afterwards, apart from the
+    // active tab and the open state. RenamesSeen is the number of renames GroupStore had made when the set
+    // was read, and GroupStore.Now turns the paths here into today's paths with it.
+
     /// <summary>One pinned folder. Backed by a single .lnk inside a group folder.</summary>
     public sealed class PinnedFolder
     {
@@ -10,8 +19,8 @@ namespace QuickPane.Models
         public string TargetPath { get; set; }     // resolved shortcut target
         public string LinkPath { get; set; }        // full path of the .lnk on disk
         public int Order { get; set; }              // from the NNN_ prefix
-        public bool Exists { get; set; }            // target currently resolvable
         public bool IsFile { get; set; }            // recent item that is a file, not a folder
+        public int RenamesSeen { get; set; }
     }
 
     /// <summary>One tab inside a group. Backed by a subfolder of the group folder; its pins are the
@@ -21,6 +30,8 @@ namespace QuickPane.Models
         public string Name { get; set; }            // subfolder name, TT_ prefix stripped
         public string FolderPath { get; set; }      // full path of the tab subfolder
         public int Order { get; set; }              // from the TT_ prefix
+        public bool IsGroupFolder { get; set; }     // the 1 tab of an empty group, with no subfolder yet
+        public int RenamesSeen { get; set; }
         public List<PinnedFolder> Items { get; set; } = new List<PinnedFolder>();
     }
 
@@ -31,6 +42,7 @@ namespace QuickPane.Models
         public string Name { get; set; }            // folder name, NN_ prefix stripped (ordering label)
         public string FolderPath { get; set; }      // full path of the group folder
         public int Order { get; set; }              // from the NN_ prefix
+        public int RenamesSeen { get; set; }
         public bool Expanded { get; set; } = true;
         public int ActiveTab { get; set; }          // index of the visible tab
         public List<PinnedTab> Tabs { get; set; } = new List<PinnedTab>();

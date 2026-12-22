@@ -27,7 +27,6 @@ namespace QuickPane.UI
         public event EventHandler CloseRequested;
 
         private SettingsStore _settings;
-        private GroupStore _groups;
         private Point _dragStart;
         private string _openTab = "Groups";   // survives a rebuild, so reordering does not throw you back
         private bool _maybeDrag;
@@ -67,11 +66,19 @@ namespace QuickPane.UI
             KeyDown += (s, e) => { if (e.Key == Key.Escape) Raise(); };
         }
 
-        public void Bind(SettingsStore settings, GroupStore groups)
+        public void Bind(SettingsStore settings)
         {
             _settings = settings;
-            _groups = groups;
+            App.Theme.ThemeChanged += BuildUI;
+            SshfsService.MountStatusChanged += BuildUI;
             BuildUI();
+        }
+
+        /// <summary>Stop listening. Called when the window closes.</summary>
+        public void Release()
+        {
+            App.Theme.ThemeChanged -= BuildUI;
+            SshfsService.MountStatusChanged -= BuildUI;
         }
 
         private void BuildUI()
@@ -99,6 +106,7 @@ namespace QuickPane.UI
                 Cursor = Cursors.Hand,
                 Padding = new Thickness(6)
             };
+            UiHelpers.NameButton(close, "Close");
             close.Click += (a, b) => Raise();
             Grid.SetColumn(close, 1);
             title.Children.Add(close);
@@ -321,7 +329,7 @@ namespace QuickPane.UI
                 Cursor = Cursors.Hand,
                 FontSize = 13,
                 FontWeight = FontWeights.SemiBold,
-                Foreground = Brushes.White,
+                Foreground = UiHelpers.AppBrush("TextOnAccent"),
                 Background = UiHelpers.AppBrush("AccentBrush"),
                 BorderThickness = new Thickness(0),
                 Padding = new Thickness(14, 6, 14, 6),
@@ -346,8 +354,8 @@ namespace QuickPane.UI
                 if (!string.IsNullOrEmpty(r.Error)) { status.Text = "Update check failed"; status.ToolTip = r.Error; return; }
                 if (!r.Available) { status.Text = "Up to date"; return; }
 
-                status.Text = "Version " + r.Latest.ToString(3) + " is available";
-                download.Content = "Download " + r.Latest.ToString(3);
+                status.Text = "Version " + UpdateService.Display(r.Latest) + " is available";
+                download.Content = "Download " + UpdateService.Display(r.Latest);
                 download.ToolTip = r.DownloadUrl;
                 download.Visibility = Visibility.Visible;
                 var url = r.DownloadUrl;
@@ -384,6 +392,7 @@ namespace QuickPane.UI
                 Foreground = UiHelpers.AppBrush("TextPrimary")
             });
             btn.Content = sp;
+            System.Windows.Automation.AutomationProperties.SetName(btn, "Buy me a coffee");
             btn.Click += (a, b) => SidebarControl.OpenSupportLink();
             return btn;
         }

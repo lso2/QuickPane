@@ -1,56 +1,58 @@
+// RecentAppsSection.cs
+// Purpose: the Recent Apps section: a row for each program used lately, and a browser's profiles beneath its row.
+// Reason: the section draws the list that RecentAppsService keeps, and it redraws when that list changes.
+// Defines: RecentAppsSection.
+// Doc: docs/notes/QuickPane/UI/RecentAppsSection.cs.md
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Media;
+using System.Windows.Threading;
 using QuickPane.Services;
 
 namespace QuickPane.UI
 {
     /// <summary>
-    /// The applications you have been using. A row opens its app; the folder that app's dialog was last
-    /// sent to is on the row's right-click menu, because reopening the program and going back to where it
-    /// was working are two different intentions and only one of them is a click away in Windows already.
+    /// A row opens its app. The folder that app's dialog was last sent to is on the row's right-click menu:
+    /// reopening the program and going back to where it was working are two different intentions, and only
+    /// one of them is a click away in Windows already.
     /// </summary>
     internal sealed class RecentAppsSection : UserControl
     {
         private readonly StackPanel _root = new StackPanel();
+        private readonly SectionFrame _frame;
+        private readonly RowCache _rows = new RowCache();
         private Action<string> _navigate;
-        private bool _expanded = true;
-        private bool _wired;
-        private bool _pendingRebuild;
+        private bool _wired, _detached, _refreshQueued, _waitingForPointer;
 
         public RecentAppsSection()
         {
             Focusable = false;
             Content = _root;
-            Unloaded += (s, e) => Detach();
+            _frame = new SectionFrame(_root, "recentapps", "Recent Apps", FillRows);
+            // Windows theme changes unload a pane's content and load it again.
+            Loaded += (s, e) => { if (!_wired) { Wire(); OnChanged(false); } };
+            Unloaded += (s, e) => Unwire();
 
-            // This list reorders itself every time another program comes to the front. Rebuilding it
-            // under the pointer would move a row out from under a click already in progress, so a
-            // rebuild that arrives while the pointer is here waits until the pointer leaves.
-            MouseLeave += (s, e) =>
-            {
-                if (!_pendingRebuild || _navigate == null) return;
-                _pendingRebuild = false;
-                Build(_navigate);
-            };
+            // The list reorders itself every time another program comes to the front. A redraw that arrives
+            // while the pointer is here waits until the pointer leaves, and no row moves out from under a
+            // click already in progress.
+            MouseLeave += (s, e) => { if (_waitingForPointer) OnChanged(true); };
         }
 
         private void Wire()
         {
-            if (_wired) return;
+            if (_wired || _detached) return;
             _wired = true;
             if (App.RecentApps != null) App.RecentApps.Changed += OnChanged;
             AppShortcuts.Loaded += OnIconsLoaded;   // icons improve once the Start menu has been read
             AppShortcuts.BeginLoad();
         }
 
-        /// <summary>Release subscriptions. Called by the pane, because a pane hosted in an HwndSource
-        /// never raises Unloaded.</summary>
-        public void Detach()
+        private void Unwire()
         {
             if (!_wired) return;
             _wired = false;
@@ -58,137 +60,132 @@ namespace QuickPane.UI
             AppShortcuts.Loaded -= OnIconsLoaded;
         }
 
+        /// <summary>Release this section for good. Called by the pane, because a pane hosted in an
+        /// HwndSource never raises Unloaded. A redraw that is still queued finds the section detached and
+        /// does nothing.</summary>
+        public void Detach()
+        {
+            _detached = true;
+            Unwire();
+        }
+
         private void OnIconsLoaded() { OnChanged(false); }
 
-        /// <param name="asked">True when a person acted on the list, which redraws it at once. A change
-        /// that came from another program reaching the front waits until the pointer is away, so a row
-        /// never moves out from under a click already in progress.</param>
+        /// <param name="asked">True when a person acted on the list, which redraws it under the pointer
+        /// too.</param>
         private void OnChanged(bool asked)
         {
-            if (_navigate == null) return;
+            if (_detached || _navigate == null) return;
+            if (!asked && IsMouseOver) { _waitingForPointer = true; return; }
+            _waitingForPointer = false;
+            if (_refreshQueued) return;
+            _refreshQueued = true;
             Dispatcher.BeginInvoke(new Action(() =>
             {
-                if (!asked && IsMouseOver) { _pendingRebuild = true; return; }
-                _pendingRebuild = false;
-                Build(_navigate);
-            }), System.Windows.Threading.DispatcherPriority.Background);
+                _refreshQueued = false;
+                if (!_detached) Refresh();
+            }), DispatcherPriority.Loaded);
         }
 
         public void Build(Action<string> navigate)
         {
+            if (_detached) return;
             _navigate = navigate;
             Wire();
-            _root.Children.Clear();
-            if (App.RecentApps == null) return;
-
-            var items = new StackPanel();
-            RotateTransform chevron = null;
-            TextBlock label;
-            _expanded = UiState.GetExpanded("section:recentapps");
-            var header = UiHelpers.BuildHeader(
-                RecentsSection.SectionTitle("recentapps", "Recent Apps"),
-                () =>
-                {
-                    _expanded = !_expanded;
-                    UiState.SetExpanded("section:recentapps", _expanded);
-                    UiHelpers.ToggleExpand(items, chevron, _expanded);
-                },
-                () => RecentsSection.RenameSectionPrompt("recentapps", "Recent Apps"),
-                out chevron, out label);
-            header.ContextMenu = RecentsSection.SectionMenu("recentapps", "Recent Apps");
-
-            var source = App.Settings != null ? App.Settings.Current.RecentAppsSource : "both";
-            foreach (var entry in App.RecentApps.ItemsFor(source))
-                items.Children.Add(BuildRow(entry));
-
-            if (_expanded) chevron.Angle = 90;
-            else { items.Visibility = Visibility.Collapsed; items.MaxHeight = 0; }
-
-            _root.Children.Add(header);
-            _root.Children.Add(items);
+            Refresh();
         }
 
-        private FrameworkElement BuildRow(RecentAppsService.Entry entry)
+        private void Refresh()
         {
-            var captured = entry;
-            var icon = IconHelper.GetAppIcon(entry.ExePath);
-            var profiles = BrowserProfiles.For(entry.ExePath);
+            _frame.Refresh();
+            var pane = SidebarControl.Owning(this);
+            if (pane != null) pane.RowsChanged();
+        }
 
-            // A browser is several signed-in identities behind one program, so its row opens out into
-            // them rather than pretending there is only one thing behind the icon. Every row is built the
-            // same way whether or not it has any, so they line up down one edge.
-            bool hasProfiles = profiles.Count > 1;
+        internal void SetSearching(bool searching) { _frame.SetSearching(searching); }
+
+        private void FillRows()
+        {
+            _rows.Begin();
+            if (App.RecentApps != null)
+            {
+                foreach (var item in App.RecentApps.ItemsFor(App.Settings.Current.RecentAppsSource))
+                {
+                    var entry = item;
+                    var profiles = BrowserProfiles.For(entry.ExePath);
+                    var shows = entry.Name + "|" + entry.Folder + "|" + AppShortcuts.IsLoaded + "|" +
+                        string.Join("|", profiles.Select(p => p.Name + p.Arguments));
+                    _rows.Add(entry.ExePath, shows, () => BuildRow(entry, profiles));
+                }
+            }
+            _rows.End(_frame.Items);
+        }
+
+        // A browser is several signed-in identities behind one program, and its row opens out into them.
+        // Every row is built the same way whether or not it has any, and they line up down one edge.
+        private FrameworkElement BuildRow(RecentAppsService.Entry entry, List<BrowserProfiles.Profile> profiles)
+        {
+            Func<int, List<FrameworkElement>> children = null;
+            if (profiles.Count > 1) children = level => ProfileRows(entry, profiles, level);
+
             var node = new FolderTreeNode(entry.Name, entry.ExePath, true, _navigate, 0,
-                isFile: !hasProfiles, overrideIcon: icon, pinContext: null,
-                childProvider: hasProfiles ? (Func<int, List<FrameworkElement>>)
-                    (level => ProfileRows(captured, profiles, icon, level)) : null,
-                onClick: () => Launch(captured.ExePath, null));
-            node.Row.ToolTip = Tip(entry);
-            node.Row.ContextMenu = BuildMenu(captured);
+                isFile: children == null, showIcon: i => IconHelper.ShowAppIcon(i, entry.ExePath),
+                childProvider: children, onClick: () => Launch(entry.ExePath, null));
+            node.Row.ToolTip = entry.ExePath +
+                (string.IsNullOrEmpty(entry.Folder) ? "" : Environment.NewLine + "Last folder: " + entry.Folder);
+            UiHelpers.MenuOnOpen(node.Row, m => FillMenu(m, entry));
             return node;
         }
 
         private List<FrameworkElement> ProfileRows(RecentAppsService.Entry entry,
-            List<BrowserProfiles.Profile> profiles, ImageSource icon, int level)
+            List<BrowserProfiles.Profile> profiles, int level)
         {
             var rows = new List<FrameworkElement>();
             foreach (var p in profiles)
             {
-                var captured = p;
-                var row = new FolderTreeNode(p.Name, entry.ExePath, true, _navigate, level,
-                    isFile: true, overrideIcon: icon, pinContext: null, childProvider: null,
-                    onClick: () => Launch(entry.ExePath, captured.Arguments));
-                row.Row.ToolTip = p.Name + Environment.NewLine + entry.Name;
+                var profile = p;
+                var row = new FolderTreeNode(profile.Name, entry.ExePath, true, _navigate, level,
+                    isFile: true, showIcon: i => IconHelper.ShowAppIcon(i, entry.ExePath),
+                    onClick: () => Launch(entry.ExePath, profile.Arguments));
+                row.Row.ToolTip = profile.Name + Environment.NewLine + entry.Name;
                 rows.Add(row);
             }
             return rows;
         }
 
-        private static string Tip(RecentAppsService.Entry entry)
+        private void FillMenu(ContextMenu menu, RecentAppsService.Entry entry)
         {
-            return entry.ExePath +
-                (string.IsNullOrEmpty(entry.Folder) ? "" : Environment.NewLine + "Last folder: " + entry.Folder);
-        }
-
-        private ContextMenu BuildMenu(RecentAppsService.Entry entry)
-        {
-            var menu = new ContextMenu();
             menu.Items.Add(Item("Open " + entry.Name, () => Launch(entry.ExePath, null)));
-
             if (!string.IsNullOrEmpty(entry.Folder))
-                menu.Items.Add(Item("Open last folder", () => { if (_navigate != null) _navigate(entry.Folder); }));
-
-            menu.Items.Add(Item("Open file location", () =>
-            {
-                var dir = Path.GetDirectoryName(entry.ExePath);
-                if (!string.IsNullOrEmpty(dir) && _navigate != null) _navigate(dir);
-            }));
-
+                menu.Items.Add(Item("Open last folder", () => _navigate(entry.Folder)));
+            menu.Items.Add(Item("Open file location", () => _navigate(Path.GetDirectoryName(entry.ExePath))));
             menu.Items.Add(new Separator());
             menu.Items.Add(Item("Forget " + entry.Name, () => App.RecentApps.Forget(entry.ExePath)));
             menu.Items.Add(Item("Forget all", () => App.RecentApps.Clear()));
-            return menu;
         }
 
+        // Starting a program can take seconds when its disk is asleep.
         private static void Launch(string exePath, string arguments)
         {
-            try
+            WorkQueue.RunFileOperation(() =>
             {
-                if (string.IsNullOrEmpty(exePath)) { Log.Info("a recent app row carried no path."); return; }
-                if (!File.Exists(exePath))
+                try
                 {
-                    Log.Info("\"" + exePath + "\" is no longer on disk, so the row did not open it.");
-                    return;
+                    if (!File.Exists(exePath))
+                    {
+                        Log.Info("\"" + exePath + "\" is no longer on disk, so the row did not open it.");
+                        return;
+                    }
+                    Log.Info("opening " + exePath + " " + (arguments ?? "") + " from the recent apps list.");
+                    Process.Start(new ProcessStartInfo(exePath)
+                    {
+                        Arguments = arguments ?? "",
+                        UseShellExecute = true,
+                        WorkingDirectory = Path.GetDirectoryName(exePath) ?? ""
+                    });
                 }
-                Log.Info("opening " + exePath + " " + (arguments ?? "") + "from the recent apps list.");
-                Process.Start(new ProcessStartInfo(exePath)
-                {
-                    Arguments = arguments ?? "",
-                    UseShellExecute = true,
-                    WorkingDirectory = Path.GetDirectoryName(exePath) ?? ""
-                });
-            }
-            catch (Exception ex) { Log.Error("open '" + exePath + "'", ex); }
+                catch (Exception ex) { Log.Error("open '" + exePath + "'", ex); }
+            });
         }
 
         private static MenuItem Item(string header, Action action)

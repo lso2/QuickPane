@@ -1,3 +1,8 @@
+// RecentTracker.cs
+// Purpose: notices which folder and which program is in front, for the Recent and Recent Apps lists.
+// Reason: the lists reflect real use, and not only what was opened through the pane.
+// Defines: RecentTracker.
+// Doc: docs/notes/QuickPane/Explorer/RecentTracker.cs.md
 using System;
 using System.Windows.Threading;
 using QuickPane.Interop;
@@ -11,8 +16,8 @@ namespace QuickPane.Explorer
     /// usage and not only folders opened through QuickPane. It reacts to window activation and runs a
     /// slow safety poll. There is deliberately no NAMECHANGE hook: that event fires for nearly every
     /// control text change on the desktop, and answering each one with a cross-process Shell COM
-    /// enumeration stalled the input queue the UI thread shares with Explorer. The COM query itself
-    /// always runs on the background worker, never on the UI thread.
+    /// enumeration stalled the input queue the UI thread shares with Explorer. The COM query runs on the
+    /// recents thread.
     /// </summary>
     internal sealed class RecentTracker : IDisposable
     {
@@ -21,6 +26,14 @@ namespace QuickPane.Explorer
         private volatile bool _busy;    // one COM query in flight at a time
         private IntPtr _lastHwnd;
         private string _lastPath;
+
+        // The window and title of the last query. Answering one takes Explorer about 6 ms. Its title changes with
+        // the folder, and the query is repeated less often while the title stays the same: the next folder
+        // can have the name of the one before it.
+        private const int SameTitleMs = 10000;
+        private IntPtr _askedHwnd;
+        private string _askedTitle;
+        private int _askedAt;
 
         public void Start()
         {
@@ -43,24 +56,15 @@ namespace QuickPane.Explorer
             Track(hwnd);
         }
 
-        // Which program was just switched to. Reading the path is a pair of handle calls, so it happens
-        // inline; deciding whether it belongs on the list, and writing the file, happens on the worker.
+        // Which program was just switched to. Reading the path is a pair of handle calls. Whether it belongs
+        // on the list is decided on a background thread.
         private void NoteApp(IntPtr hwnd)
         {
             if (App.RecentApps == null) return;
             if (hwnd == _lastAppHwnd) return;
             _lastAppHwnd = hwnd;
-            try
-            {
-                var exe = NM.ExePathOf(hwnd);
-                if (string.IsNullOrEmpty(exe)) return;
-                WorkQueue.Post(() =>
-                {
-                    try { App.RecentApps.RecordRunning(exe); }
-                    catch (Exception ex) { Log.Error("note the app in front", ex); }
-                });
-            }
-            catch (Exception ex) { Log.Error("read the app in front", ex); }
+            var exe = NM.ExePathOf(hwnd);
+            if (!string.IsNullOrEmpty(exe)) App.RecentApps.RecordRunning(exe);
         }
 
         private IntPtr _lastAppHwnd;
@@ -71,8 +75,15 @@ namespace QuickPane.Explorer
             var c = NM.ClassOf(hwnd);
             if (c != "CabinetWClass" && c != "ExploreWClass") return;
 
+            var title = NM.TextOf(hwnd);
+            int now = Environment.TickCount;
+            if (hwnd == _askedHwnd && title == _askedTitle && now - _askedAt < SameTitleMs) return;
+            _askedHwnd = hwnd;
+            _askedTitle = title;
+            _askedAt = now;
+
             _busy = true;
-            WorkQueue.Post(() =>
+            WorkQueue.PostRecents(() =>
             {
                 try
                 {

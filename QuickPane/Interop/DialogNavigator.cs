@@ -1,46 +1,24 @@
+// DialogNavigator.cs
+// Purpose: recognizes file Open/Save dialogs and takes them to a folder.
+// Reason: a file dialog is a window of another app, and the Shell automation that drives Explorer does not reach it.
+// Defines: DialogNavigator, DialogNavigator.DialogKind.
+// Doc: docs/notes/QuickPane/Interop/DialogNavigator.cs.md
 using System;
+using System.Collections.Generic;
 using System.Text;
+using System.Threading;
 using QuickPane.Services;
 using NM = QuickPane.Interop.NativeMethods;
 
 namespace QuickPane.Interop
 {
     /// <summary>
-    /// Drives a file Open/Save common dialog to a folder. These dialogs are not Explorer windows, so the
-    /// Shell automation used for Explorer does not apply. The address bar is written instead, and the
-    /// write is read back before Enter is pressed, because a dialog that ignores or rewrites the path
-    /// used to leave the pane looking like it had navigated when nothing moved. A rejected write is now
-    /// named in the journal and the classic route is tried instead.
+    /// The folder is written into the dialog's address bar and read back before Enter is pressed. A dialog
+    /// that ignored or rewrote the path is named in the journal. Every method that sends something to a
+    /// dialog waits for it, and runs on the navigation thread.
     /// </summary>
     internal static class DialogNavigator
     {
-        /// <summary>True if hwnd is a file Open/Save dialog. The reliable signal across both the classic
-        /// (GetOpenFileName) and the newer common-item dialogs is a dialog window (#32770) that contains
-        /// a File name combo (ComboBoxEx32). Plain message boxes are #32770 too but have no such combo.
-        /// The combo is often nested several levels deep, so the search is recursive.</summary>
-        public static bool IsFileDialog(IntPtr hwnd)
-        {
-            if (!NM.IsWindow(hwnd)) return false;
-            var cls = NM.ClassOf(hwnd);
-            if (cls == "CabinetWClass" || cls == "ExploreWClass") return false; // real Explorer, handled elsewhere
-            // Only real dialog windows. This is critical: the desktop (Progman/WorkerW) also hosts a
-            // SHELLDLL_DefView, and must never be treated as a dialog or it gets reparented and mangled.
-            if (cls != "#32770") return false;
-            // The classic dialog has a ComboBoxEx32 File name box; the modern (IFileDialog) one instead
-            // hosts the shell file view (SHELLDLL_DefView) with a plain ComboBox. Accept either. One
-            // enumeration pass checks both classes and gives up on huge trees (Photoshop dialogs carry
-            // dozens of DroverLord children), so probing a foreign dialog stays cheap.
-            bool found = false;
-            int visited = 0;
-            NM.EnumChildWindows(hwnd, (h, l) =>
-            {
-                var c = NM.ClassOf(h);
-                if (c == "ComboBoxEx32" || c == "SHELLDLL_DefView") { found = true; return false; }
-                return ++visited < 256;
-            }, IntPtr.Zero);
-            return found; // plain message boxes have neither marker
-        }
-
         private static IntPtr FindDescendant(IntPtr root, string cls)
         {
             IntPtr found = IntPtr.Zero;
@@ -52,33 +30,25 @@ namespace QuickPane.Interop
             return found;
         }
 
-        private static bool HasDescendant(IntPtr root, string cls)
-        {
-            return FindDescendant(root, cls) != IntPtr.Zero;
-        }
-
         /// <summary>What kind of file dialog a window is, or that it is too early to tell.</summary>
         public enum DialogKind
         {
-            NotReady,   // the child tree is still being built, so no verdict is safe yet
-            Modern,     // the common item dialog: navigation pane, address band, shell view
+            NotReady,   // the controls are still being built, or it is not a file dialog at all
+            Modern,     // the common item dialog, which has the address bar of an Explorer window
             Classic     // legacy comdlg32 (GetOpenFileName/GetSaveFileName), e.g. IrfanView
         }
 
-        /// <summary>Classify a file dialog from its child tree in one enumeration.
+        /// <summary>Tell the kind of a dialog window (#32770) from the controls in it, in 1 pass and with no
+        /// message to it.
         ///
-        /// The File name ComboBoxEx32 does not identify the classic dialog, because the modern one hosts
-        /// one too, so treating it as the marker sent every ordinary Windows Open and Save dialog down
-        /// the beside path and the configured pane mode never applied to them. "No modern markers" is
-        /// not enough either: a dialog is attached to the moment it is shown, when only part of its tree
-        /// exists, and a modern dialog that has built its combo but not yet its navigation chrome looks
-        /// exactly like a classic one. Both kinds are therefore recognized by positive evidence, and
-        /// anything else is NotReady for the caller to retry rather than guess at.</summary>
+        /// Both kinds are recognized by what they have. A File name combo alone does not say which one it is,
+        /// and "no modern controls" can mean that they do not exist yet. Large trees are given up on:
+        /// Photoshop's dialogs have dozens of controls and are looked at every time one opens.</summary>
         public static DialogKind Classify(IntPtr hwnd)
         {
             if (!NM.IsWindow(hwnd)) return DialogKind.NotReady;
 
-            bool combo = false, shellView = false, modern = false;
+            bool combo = false, shellView = false, directUi = false, addressBar = false;
             int visited = 0;
             NM.EnumChildWindows(hwnd, (h, l) =>
             {
@@ -86,35 +56,24 @@ namespace QuickPane.Interop
                 {
                     case "ComboBoxEx32": combo = true; break;
                     case "SHELLDLL_DefView": shellView = true; break;
-                    case "DUIViewWndClassName":
-                    case "NamespaceTreeControl":
-                    case "Address Band Root":
-                        modern = true;
-                        return false;   // settled; nothing else can change the verdict
+                    case "DUIViewWndClassName": directUi = true; break;
+                    case "Address Band Root": addressBar = true; return false; // no other dialog has one
                 }
                 return ++visited < 256;
             }, IntPtr.Zero);
 
-            if (modern) return DialogKind.Modern;
-            // comdlg32 always carries both its File name combo and its file list. Either alone is a tree
-            // that is still filling in.
-            if (combo && shellView) return DialogKind.Classic;
-            return DialogKind.NotReady;
-        }
-
-        /// <summary>True for the legacy comdlg32 dialog, whose layout is owned by comdlg32 and breaks if
-        /// its controls are reparented or shifted, so the pane attaches beside it rather than inside.</summary>
-        public static bool IsClassicDialog(IntPtr hwnd)
-        {
-            return Classify(hwnd) == DialogKind.Classic;
+            if (addressBar || (directUi && (combo || shellView))) return DialogKind.Modern;
+            // comdlg32 always has both its File name combo and its file list. Either alone is a dialog that
+            // is still being built.
+            return combo && shellView && !directUi ? DialogKind.Classic : DialogKind.NotReady;
         }
 
         /// <summary>Apps whose File name box committed the dialog instead of navigating into the folder.
         /// Their later dialogs never take the fallback route again, so an app that saves on a directory
         /// path can do it at most once and is named in the journal when it does.</summary>
-        private static readonly System.Collections.Generic.HashSet<string> _committingApps =
-            new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private static readonly HashSet<string> _committingApps = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
+        /// <summary>Take a dialog to a folder. True when the dialog went there.</summary>
         public static bool Navigate(IntPtr dlg, string path)
         {
             try
@@ -127,52 +86,50 @@ namespace QuickPane.Interop
                 // the path, which is the signal the navigation is checked against below.
                 var typed = path.EndsWith("\\") ? path : path + "\\";
 
-                // Prefer the address bar. Writing the path there changes the folder without ever touching
-                // the File name box, so it cannot trigger a save. This is the only safe route for app
-                // dialogs such as Photoshop's, whose File name box commits a save on Enter regardless of
-                // what it holds.
-                IntPtr addr = FindAddressEdit(dlg);
-                if (addr != IntPtr.Zero && WriteAndVerify(addr, typed, "address bar"))
+                // The address bar changes the folder without ever touching the File name box, and it cannot
+                // trigger a save or pick a folder.
+                IntPtr addr = OpenAddressBox(dlg);
+                if (addr != IntPtr.Zero) return NavigateByAddressBox(dlg, addr, typed);
+
+                // A classic comdlg32 dialog has no address bar, and its File name box opens a folder.
+                if (Classify(dlg) != DialogKind.Classic)
                 {
-                    SendEnter(addr);
-                    string after;
-                    if (Consumed(addr, typed, out after)) return true;
-
-                    // An address bar that still holds what was written normally means the Enter was
-                    // dropped, because the shell rewrites a path it accepts. A path already in the form
-                    // the shell displays has nothing to rewrite, so the text is identical after a
-                    // navigation that worked. Scoring that as a failure is what sent a drive root on to
-                    // the File name box, where pressing Open closed the dialog under the user and then
-                    // barred that app from the route for the rest of the session.
-                    if (IsAlreadyCanonical(typed)) return true;
-
-                    // The write landed and the Enter did not, which is the case that made Save As look
-                    // intermittent: the pane reported a navigation the dialog never performed. Naming it
-                    // here is what puts the pattern in the journal instead of leaving it to memory.
-                    Log.Event("glitch", "the " + Owner(dlg) + " dialog " + dlg.ToString("X") +
-                        " accepted \"" + typed + "\" in its address bar but still held \"" + after +
-                        "\" afterwards, so the Enter was ignored and the folder did not change.");
+                    Log.Event("dialog", "no usable address bar on the " + Owner(dlg) + " dialog " + dlg.ToString("X") + ".");
+                    if (PicksFolders(dlg)) return false; // its OK button picks whatever the box holds
                 }
-                else if (addr == IntPtr.Zero && !IsClassicDialog(dlg))
-                {
-                    // Classic comdlg32 has no address band by design and goes straight to the box below,
-                    // so only a modern dialog missing one is worth a line.
-                    Log.Event("dialog", "no usable address bar on the " + Owner(dlg) + " dialog " +
-                        dlg.ToString("X") + ", so the File name box is used instead.");
-                }
-
-                // The File name box is the only route a classic comdlg32 dialog has, so what is safe to
-                // send there depends on whether an address bar was available at all.
-                return NavigateByFileNameBox(dlg, typed, addr != IntPtr.Zero);
+                return NavigateByFileNameBox(dlg, typed);
             }
             catch (Exception ex) { Log.Event("dialog", "navigation failed for '" + path + "'", ex); return false; }
         }
 
-        /// <summary>Write a folder path into the File name box and submit it. Both comdlg32 and the modern
-        /// common item dialog navigate rather than save when the text names a directory, which is what the
-        /// trailing separator guarantees, and an app that commits anyway is remembered by name so it is
-        /// never offered this route a second time.</summary>
-        private static bool NavigateByFileNameBox(IntPtr dlg, string typed, bool hadAddressBar)
+        private static bool NavigateByAddressBox(IntPtr dlg, IntPtr box, string typed)
+        {
+            if (!WriteAndVerify(box, typed, "address bar")) return false;
+            SendEnter(box);
+            string after;
+            // A path already in the form the shell displays has nothing to rewrite, and the text can be
+            // the same after a navigation that worked.
+            if (Consumed(box, typed, out after) || IsAlreadyCanonical(typed)) return true;
+
+            Log.Event("glitch", "the " + Owner(dlg) + " dialog " + dlg.ToString("X") + " accepted \"" + typed +
+                "\" in its address bar but still held \"" + after + "\" afterwards, so the Enter was ignored and the folder did not change.");
+            return false;
+        }
+
+        /// <summary>True for a Select Folder dialog. It has a box for a folder name in the place of the File
+        /// name combo.</summary>
+        private static bool PicksFolders(IntPtr dlg)
+        {
+            IntPtr box = NM.GetDlgItem(dlg, FolderNameBox);
+            return box != IntPtr.Zero && NM.IsWindowVisible(box) && NM.ClassOf(box) == "Edit";
+        }
+
+        private const int FolderNameBox = 0x480; // edt1 in dlgs.h
+
+        /// <summary>Write a folder path into the File name box and submit it. A dialog opens the folder when
+        /// the text names one, which the trailing separator guarantees. An app that commits anyway is
+        /// remembered by name and never offered this route a second time.</summary>
+        private static bool NavigateByFileNameBox(IntPtr dlg, string typed)
         {
             var owner = Owner(dlg);
             if (_committingApps.Contains(owner))
@@ -191,17 +148,6 @@ namespace QuickPane.Interop
                 return false;
             }
 
-            // A drive root in this box is what closed modern Save dialogs outright, and for those the
-            // address bar route above already handles it. A classic comdlg32 dialog has no address bar,
-            // so this box is its only way to reach a drive, and refusing it here left clicking C: or D:
-            // doing nothing at all in those apps.
-            if (hadAddressBar && IsAlreadyCanonical(typed))
-            {
-                Log.Event("dialog", "the File name box is not used for the drive root \"" + typed +
-                    "\" on the " + owner + " dialog, because a dialog that reads it as a filename closes.");
-                return false;
-            }
-
             if (!WriteAndVerify(edit, typed, "File name box")) return false;
 
             IntPtr ok = NM.GetDlgItem(dlg, NM.IDOK);
@@ -212,7 +158,7 @@ namespace QuickPane.Interop
             // recorded and its dialogs keep to the address bar from here on.
             for (int i = 0; i < 8; i++)
             {
-                System.Threading.Thread.Sleep(100);
+                Thread.Sleep(100);
                 if (!NM.IsWindow(dlg))
                 {
                     _committingApps.Add(owner);
@@ -242,11 +188,9 @@ namespace QuickPane.Interop
         private static bool Consumed(IntPtr hwnd, string typed, out string after)
         {
             after = typed;
-            // Short window on purpose: this runs on the shared worker, and the cost of giving up too
-            // early is only a second navigation to the folder the dialog already reached.
-            for (int i = 0; i < 6; i++)
+            for (int waited = 0; waited < ConsumeMs; waited += PollMs)
             {
-                System.Threading.Thread.Sleep(100);
+                Thread.Sleep(PollMs);
                 if (!NM.IsWindow(hwnd)) { after = "(gone)"; return true; }
                 var got = ReadText(hwnd);
                 if (got == null) continue;
@@ -256,9 +200,11 @@ namespace QuickPane.Interop
             return false;
         }
 
-        // All sends into a foreign dialog use a timeout: the target app may be busy (Photoshop
-        // writing a file), and a plain SendMessage would block us for as long as it takes, which
-        // stalls the input queue our UI thread shares with Explorer in Inside mode.
+        private const int PollMs = 15;
+        private const int ConsumeMs = 1000;
+
+        // All sends into a foreign dialog use a timeout. The app may be busy (Photoshop writing a file), and
+        // the next folder click waits for this one.
         private const uint SendTimeoutMs = 1500;
 
         /// <summary>Write text into a foreign control and read it back. A dialog that rejects the write,
@@ -328,10 +274,35 @@ namespace QuickPane.Interop
             SendTimeout(edit, NM.WM_KEYUP, new IntPtr(NM.VK_RETURN), IntPtr.Zero);
         }
 
-        /// <summary>The address bar's editable path box, under "Address Band Root". Writing it and
-        /// pressing Enter changes the dialog's folder without touching the File name box, so it can never
-        /// trigger a save. Only an enabled Edit with real width counts, because the band also carries
-        /// collapsed and placeholder edits that swallow a write and report nothing back.</summary>
+        /// <summary>The address bar's path box. A dialog shows the folders as buttons and creates the box when
+        /// the empty end behind the last button is clicked.</summary>
+        private static IntPtr OpenAddressBox(IntPtr dlg)
+        {
+            IntPtr box = FindAddressEdit(dlg);
+            if (box != IntPtr.Zero) return box;
+            IntPtr parent = FindDescendant(dlg, "Breadcrumb Parent");
+            IntPtr buttons = parent == IntPtr.Zero ? IntPtr.Zero : NM.FindWindowEx(parent, IntPtr.Zero, "ToolbarWindow32", null);
+            NM.RECT r;
+            if (buttons == IntPtr.Zero || !NM.IsWindowVisible(buttons) || !NM.GetWindowRect(buttons, out r)) return IntPtr.Zero;
+
+            double scale = NM.ScaleOf(buttons);
+            int x = (int)(r.Width / scale) - 4, y = (int)(r.Height / scale) / 2;
+            var at = new IntPtr((y << 16) | (x & 0xFFFF));
+            NM.PostMessage(buttons, NM.WM_LBUTTONDOWN, new IntPtr(1), at);
+            NM.PostMessage(buttons, NM.WM_LBUTTONUP, IntPtr.Zero, at);
+            for (int waited = 0; waited < OpenBoxMs && box == IntPtr.Zero; waited += PollMs)
+            {
+                Thread.Sleep(PollMs);
+                box = FindAddressEdit(dlg);
+            }
+            return box;
+        }
+
+        private const int OpenBoxMs = 1000;
+
+        /// <summary>The path box under "Address Band Root". Only an enabled Edit with real width counts,
+        /// because the band also has collapsed and placeholder edits that swallow a write and report
+        /// nothing back.</summary>
         private static IntPtr FindAddressEdit(IntPtr dlg)
         {
             IntPtr band = FindDescendant(dlg, "Address Band Root");
@@ -354,50 +325,28 @@ namespace QuickPane.Interop
             return bestWidth >= 40 ? best : IntPtr.Zero;
         }
 
-        // The editable File name control: ComboBoxEx32 -> ComboBox -> Edit, nested anywhere in the tree.
+        // The File name box: an Edit in a ComboBox, which is in a ComboBoxEx32 in some dialogs. The address
+        // bar has a path box built the same way, and a path written there followed by OK would save the file.
         private static IntPtr FindFileNameEdit(IntPtr dlg)
         {
-            IntPtr cbex = FindDescendant(dlg, "ComboBoxEx32");
-            if (cbex != IntPtr.Zero)
-            {
-                IntPtr cb = NM.FindWindowEx(cbex, IntPtr.Zero, "ComboBox", null);
-                if (cb != IntPtr.Zero)
-                {
-                    IntPtr edit = NM.FindWindowEx(cb, IntPtr.Zero, "Edit", null);
-                    if (edit != IntPtr.Zero) return edit;
-                }
-                IntPtr e2 = NM.FindWindowEx(cbex, IntPtr.Zero, "Edit", null);
-                if (e2 != IntPtr.Zero) return e2;
-            }
-            // Modern (IFileDialog): the File name field is a plain ComboBox with an Edit child. Pick the
-            // first ComboBox that contains an Edit; the file-type combo is a drop list with none.
+            IntPtr band = FindDescendant(dlg, "Address Band Root");
             IntPtr found = IntPtr.Zero;
             NM.EnumChildWindows(dlg, (h, l) =>
             {
-                if (NM.ClassOf(h) == "ComboBox")
-                {
-                    IntPtr e = NM.FindWindowEx(h, IntPtr.Zero, "Edit", null);
-                    if (e != IntPtr.Zero) { found = e; return false; }
-                }
-                return true;
+                if (NM.ClassOf(h) != "ComboBox" || (band != IntPtr.Zero && NM.IsChild(band, h))) return true;
+                found = NM.FindWindowEx(h, IntPtr.Zero, "Edit", null); // the file type list has none
+                return found == IntPtr.Zero;
             }, IntPtr.Zero);
-            if (found != IntPtr.Zero) return found;
-            // Last resort: any Edit descendant.
-            return FindDescendant(dlg, "Edit");
+            return found;
         }
 
-        /// <summary>Process name owning a dialog, so a journal entry names the app rather than only a
-        /// window handle.</summary>
+        /// <summary>Process name of the app a dialog belongs to, such as "brave".</summary>
         public static string Owner(IntPtr hwnd)
         {
-            try
-            {
-                uint pid;
-                NM.GetWindowThreadProcessId(hwnd, out pid);
-                if (pid == 0) return "unknown";
-                return System.Diagnostics.Process.GetProcessById((int)pid).ProcessName;
-            }
-            catch { return "unknown"; }
+            var exe = NM.ExePathOf(hwnd);
+            if (string.IsNullOrEmpty(exe)) return "unknown";
+            var name = System.IO.Path.GetFileName(exe);
+            return name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? name.Substring(0, name.Length - 4) : name;
         }
     }
 }

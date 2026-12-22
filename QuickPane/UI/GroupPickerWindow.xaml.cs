@@ -1,8 +1,11 @@
+// GroupPickerWindow.xaml.cs
+// Purpose: the small window of the "Pin to Quick Pane" command: pick a group, or name a new one, and pin the folder to it.
+// Reason: the command runs as its own short process, next to the tray app.
+// Defines: GroupPickerWindow.
+// Doc: docs/notes/QuickPane/UI/GroupPickerWindow.xaml.cs.md
 using System;
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Media;
-using Microsoft.Win32;
 using QuickPane.Models;
 using QuickPane.Services;
 using NM = QuickPane.Interop.NativeMethods;
@@ -11,8 +14,7 @@ namespace QuickPane.UI
 {
     /// <summary>
     /// Borderless popup shown by the "Pin to Quick Pane" context menu verb. Lists existing groups
-    /// plus a "New group" entry, then writes the pin. It styles itself directly from the registry
-    /// theme because in pin mode the full ThemeService is not running.
+    /// plus a "New group" entry, then writes the pin.
     /// </summary>
     public partial class GroupPickerWindow : Window
     {
@@ -26,8 +28,7 @@ namespace QuickPane.UI
             _groups = groups;
             _target = target;
             PathText.Text = target;
-            ApplyTheme();
-            BuildList();
+            ShowGroups();
         }
 
         public void ShowNearCursor()
@@ -77,20 +78,40 @@ namespace QuickPane.UI
                 NM.SWP_NOSIZE | NM.SWP_NOZORDER | NM.SWP_NOACTIVATE);
         }
 
-        private void BuildList()
+        /// <summary>List the groups as they are now, or the reason why there are none.</summary>
+        public void ShowGroups()
         {
             GroupList.Children.Clear();
+            bool readable = _groups.Notice == null;
+            OkBtn.Visibility = readable ? Visibility.Visible : Visibility.Collapsed;
+            OkBtn.IsEnabled = readable;
+            NewGroupBox.Visibility = Visibility.Collapsed;
+            if (readable) ListGroups();
+            else GroupList.Children.Add(new TextBlock
+            {
+                Text = _groups.Notice,
+                TextWrapping = TextWrapping.Wrap,
+                Foreground = UiHelpers.AppBrush("TextPrimary")
+            });
+
+            if (!IsVisible) return;
+            UpdateLayout();
+            ClampToScreen(); // the list can be longer than the one before
+        }
+
+        private void ListGroups()
+        {
             bool first = true;
             foreach (var g in _groups.Groups)
             {
                 var rb = new RadioButton
                 {
-                    Content = g.Name,
+                    Content = GroupStore.DisplayName(g),
                     Tag = g,
                     GroupName = "grp",
                     Margin = new Thickness(0, 3, 0, 3),
                     IsChecked = first,
-                    Foreground = _fg
+                    Foreground = UiHelpers.AppBrush("TextPrimary")
                 };
                 first = false;
                 GroupList.Children.Add(rb);
@@ -102,7 +123,7 @@ namespace QuickPane.UI
                 GroupName = "grp",
                 Margin = new Thickness(0, 3, 0, 3),
                 IsChecked = _groups.Groups.Count == 0,
-                Foreground = _fg
+                Foreground = UiHelpers.AppBrush("TextPrimary")
             };
             _newGroupRadio.Checked += (s, e) => { NewGroupBox.Visibility = Visibility.Visible; NewGroupBox.Focus(); };
             _newGroupRadio.Unchecked += (s, e) => NewGroupBox.Visibility = Visibility.Collapsed;
@@ -117,10 +138,7 @@ namespace QuickPane.UI
             {
                 if (_newGroupRadio.IsChecked == true)
                 {
-                    var name = NewGroupBox.Text;
-                    if (string.IsNullOrWhiteSpace(name)) name = "Group";
-                    var g = _groups.CreateGroup(name);
-                    if (g != null) _groups.AddPin(g, _target);
+                    _groups.CreateGroupNow(NewGroupBox.Text, _target);
                 }
                 else
                 {
@@ -134,7 +152,7 @@ namespace QuickPane.UI
                             break;
                         }
                     }
-                    if (selected != null) _groups.AddPin(selected, _target);
+                    if (selected != null) _groups.AddPinNow(selected, _target);
                 }
             }
             catch (Exception ex)
@@ -147,33 +165,6 @@ namespace QuickPane.UI
         private void OnCancel(object sender, RoutedEventArgs e)
         {
             Close();
-        }
-
-        // ---- self-styling from registry theme ----
-        private Brush _fg = Brushes.Black;
-
-        private void ApplyTheme()
-        {
-            bool dark = false;
-            try
-            {
-                using (var key = Registry.CurrentUser.OpenSubKey(
-                    @"SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize"))
-                {
-                    var v = key?.GetValue("AppsUseLightTheme");
-                    dark = v is int && (int)v == 0;
-                }
-            }
-            catch { }
-
-            var bg = dark ? Color.FromRgb(0x20, 0x20, 0x20) : Color.FromRgb(0xF7, 0xF7, 0xF7);
-            var border = dark ? Color.FromRgb(0x3A, 0x3A, 0x3A) : Color.FromRgb(0xCF, 0xCF, 0xCF);
-            _fg = new SolidColorBrush(dark ? Color.FromRgb(0xED, 0xED, 0xED) : Color.FromRgb(0x1A, 0x1A, 0x1A));
-
-            Shell.Background = new SolidColorBrush(bg);
-            Shell.BorderBrush = new SolidColorBrush(border);
-            TitleText.Foreground = _fg;
-            PathText.Foreground = _fg;
         }
     }
 }

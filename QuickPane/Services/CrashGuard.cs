@@ -29,7 +29,8 @@ namespace QuickPane.Services
     {
         private const string StateFileName = "session.state";
         private const string RestartFileName = "restarts.state";
-        private const int HeartbeatMs = 4000;
+        private const int CheckMs = 500;
+        private const int HeartbeatMs = 60000;
 
         /// <summary>Name of the mutex the tray instance claims. Held here rather than in App because the
         /// watchdog also tests it to tell a live tray app from its own kind.</summary>
@@ -138,12 +139,21 @@ namespace QuickPane.Services
             _beat.Start();
         }
 
+        // Written when the app does something new, and once a minute in between.
         private static void HeartbeatLoop()
         {
+            var written = DateTime.MinValue;
+            var lastWrite = Environment.TickCount;
             while (!_stop)
             {
-                try { WriteState(false); } catch { }
-                for (int i = 0; i < HeartbeatMs / 250 && !_stop; i++) Thread.Sleep(250);
+                var at = Log.LastActivityAt;
+                if (at != written || Environment.TickCount - lastWrite >= HeartbeatMs)
+                {
+                    WriteState(false);
+                    written = at;
+                    lastWrite = Environment.TickCount;
+                }
+                Thread.Sleep(CheckMs);
             }
         }
 
@@ -153,36 +163,40 @@ namespace QuickPane.Services
         public static void MarkCleanExit()
         {
             if (!_owned || _marked) return;
-            _marked = true;
             _stop = true;
-            try { WriteState(true); } catch { }
+            WriteState(true);
             Log.Event("session", "exited cleanly after " + Describe(DateTime.Now - _started) + ".");
         }
 
         // ---- heartbeat file -------------------------------------------------
 
+        // Once the clean stamp is written, a beat that was already on its way must not replace it.
+        private static readonly object StateGate = new object();
+
         private static void WriteState(bool clean)
         {
-            try
+            lock (StateGate)
             {
-                var sb = new System.Text.StringBuilder();
-                sb.AppendLine("pid=" + Process.GetCurrentProcess().Id);
-                sb.AppendLine("session=" + Log.SessionId);
-                sb.AppendLine("version=" + Log.AppVersion());
-                sb.AppendLine("started=" + Stamp(_started));
-                sb.AppendLine("beat=" + Stamp(DateTime.Now));
-                sb.AppendLine("activity=" + Sanitize(Log.LastActivity));
-                sb.AppendLine("activityAt=" + Stamp(Log.LastActivityAt));
-                sb.AppendLine("clean=" + (clean ? "1" : "0"));
-
-                // Write beside the target then replace, so a termination during the write cannot leave a
-                // half-written file that reads as a corrupt session.
-                var tmp = StatePath + ".tmp";
-                File.WriteAllText(tmp, sb.ToString());
-                if (File.Exists(StatePath)) File.Delete(StatePath);
-                File.Move(tmp, StatePath);
+                if (_marked) return;
+                _marked = clean;
+                try { WriteStateFile(clean); }
+                catch (Exception ex) { Log.Error("write session state", ex); }
             }
-            catch { }
+        }
+
+        private static void WriteStateFile(bool clean)
+        {
+            TextFile.Replace(StatePath, new[]
+            {
+                "pid=" + Process.GetCurrentProcess().Id,
+                "session=" + Log.SessionId,
+                "version=" + Log.AppVersion(),
+                "started=" + Stamp(_started),
+                "beat=" + Stamp(DateTime.Now),
+                "activity=" + Sanitize(Log.LastActivity),
+                "activityAt=" + Stamp(Log.LastActivityAt),
+                "clean=" + (clean ? "1" : "0")
+            });
         }
 
         public static SessionRecord ReadState()

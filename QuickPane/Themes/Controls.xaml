@@ -1,9 +1,9 @@
 <ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
                     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
 
-    <!-- Themed context menus, menu items, separators and scroll bars. Merged into both theme
-         dictionaries, so they reference the active theme's brushes through DynamicResource and
-         follow dark/light automatically. -->
+    <!-- Themed buttons, context menus, menu items, separators and scroll bars. Merged into every theme
+         dictionary, so they reference the active theme's brushes through DynamicResource and
+         follow it automatically. -->
 
     <!-- Plain buttons. Without this they fall back to the light Windows chrome, which is why hover
          washed out the text. Honors any Background/BorderBrush a button sets, themes the hover. -->
@@ -35,6 +35,35 @@
                 </ControlTemplate>
             </Setter.Value>
         </Setter>
+    </Style>
+
+    <!-- Buttons at the lower edge of the pane. They are drawn quietly, and at full strength under the pointer. -->
+    <Style x:Key="QuietButton" TargetType="Button">
+        <Setter Property="Opacity" Value="{DynamicResource QuietOpacity}" />
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="Cursor" Value="Hand" />
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="Button">
+                    <Border Background="{TemplateBinding Background}" Padding="{TemplateBinding Padding}">
+                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                    </Border>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+        <Style.Triggers>
+            <Trigger Property="IsMouseOver" Value="True">
+                <Setter Property="Opacity" Value="1" />
+            </Trigger>
+        </Style.Triggers>
+    </Style>
+    <Style x:Key="FaintButton" TargetType="Button" BasedOn="{StaticResource QuietButton}">
+        <Setter Property="Opacity" Value="{DynamicResource FaintOpacity}" />
+        <Style.Triggers>
+            <Trigger Property="IsMouseOver" Value="True">
+                <Setter Property="Opacity" Value="1" />
+            </Trigger>
+        </Style.Triggers>
     </Style>
 
     <!-- Separator (used as section rules) -->
@@ -140,7 +169,8 @@
                     <Grid Background="Transparent">
                         <Track x:Name="PART_Track" IsDirectionReversed="True">
                             <Track.Thumb>
-                                <Thumb Style="{StaticResource QpScrollThumb}" Margin="2,0,2,0" />
+                                <!-- 5 at the right is the width of the pane's resize grip. -->
+                                <Thumb Style="{StaticResource QpScrollThumb}" Margin="2,0,5,0" />
                             </Track.Thumb>
                             <Track.IncreaseRepeatButton>
                                 <RepeatButton Command="ScrollBar.PageDownCommand" Opacity="0" Focusable="False" />
@@ -207,7 +237,7 @@
                         </Trigger>
                         <Trigger Property="IsSelected" Value="True">
                             <Setter TargetName="Bd" Property="Background" Value="{DynamicResource AccentBrush}" />
-                            <Setter Property="Foreground" Value="White" />
+                            <Setter Property="Foreground" Value="{DynamicResource TextOnAccent}" />
                         </Trigger>
                     </ControlTemplate.Triggers>
                 </ControlTemplate>

@@ -12,9 +12,10 @@ $InstallDir = Join-Path $env:LOCALAPPDATA 'QuickPane'
 
 Write-Host 'Uninstalling QuickPane...' -ForegroundColor Cyan
 
-# 1. Stop the running instance. Disposing restores every Explorer window to its normal layout.
-Get-Process -Name 'QuickPane' -ErrorAction SilentlyContinue | Stop-Process -Force
-Start-Sleep -Milliseconds 400
+# 1. Ask the running copy to close, and wait until it and its watchdog are gone. Closing restores every Explorer
+#    window to its normal layout.
+$exe = Join-Path $InstallDir 'QuickPane.exe'
+if (Test-Path $exe) { Start-Process -FilePath $exe -ArgumentList '--exit' -Wait }
 
 # 2. Remove the context menu verb (both folder and folder-background variants).
 Remove-Item -Path 'HKCU:\Software\Classes\Directory\shell\QuickPanePin' -Recurse -Force

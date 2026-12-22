@@ -1,7 +1,15 @@
+// Log.cs
+// Purpose: the trace of the current run (debug.log) and the journal of crashes, restarts and glitches (events.log).
+// Reason: 1 line takes from 0.7 to 16 ms to write. The lines are written by a thread of their own, and the UI thread logs without a wait.
+// Defines: Log.
+// Doc: docs/notes/QuickPane/Services/Log.cs.md
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Reflection;
+using System.Text;
+using System.Threading;
 
 namespace QuickPane.Services
 {
@@ -15,11 +23,20 @@ namespace QuickPane.Services
     ///
     /// Every write is best effort because logging must never be able to take the app down. The public
     /// surface is deliberately small: Info and Error for trace, Event for anything worth finding later,
-    /// and Activity for the breadcrumb CrashGuard stamps into its heartbeat.
+    /// Activity for the breadcrumb CrashGuard stamps into its heartbeat, and Flush for the end of the process.
     /// </summary>
     internal static class Log
     {
-        private static readonly object Gate = new object();
+        private sealed class Line
+        {
+            public string File;
+            public string Text;
+        }
+
+        private static readonly object Gate = new object();             // held while the files are written
+        private static readonly List<Line> Waiting = new List<Line>();  // lines that are not in a file yet, and its own lock
+        private static readonly AutoResetEvent Due = new AutoResetEvent(false);
+        private static Thread _writer;
         private static string _dir;
         private static string _debugPath;
         private static string _eventPath;
@@ -103,12 +120,14 @@ namespace QuickPane.Services
         }
 
         /// <summary>Record something worth finding later. Categories in use are crash, restart, glitch,
-        /// dialog, navigate, shortcut, and session; anything short and stable works.</summary>
+        /// dialog, navigate, shortcut, and session; anything short and stable works. A crash is in the file when
+        /// this returns: the process can end right after it.</summary>
         public static void Event(string category, string message)
         {
             var line = "[" + (category ?? "note") + "] " + message;
             Write(_eventPath, "EVENT", line);
             Write(_debugPath, "EVENT", line);
+            if (category == "crash") Flush();
         }
 
         public static void Event(string category, string message, Exception ex)
@@ -129,7 +148,7 @@ namespace QuickPane.Services
         public static string Describe(Exception ex)
         {
             if (ex == null) return "(no exception)";
-            var sb = new System.Text.StringBuilder();
+            var sb = new StringBuilder();
             var e = ex;
             int depth = 0;
             while (e != null && depth < 6)
@@ -173,15 +192,55 @@ namespace QuickPane.Services
 
         private static void Write(string path, string level, string message)
         {
-            if (path == null) path = Path.Combine(Path.GetTempPath(), "quickpane.log");
-            var line = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + " [" + level + "] {" + _sessionId + "} " + message;
-            try
+            var line = new Line
             {
-                lock (Gate) { File.AppendAllText(path, line + Environment.NewLine); }
+                File = path ?? Path.Combine(Path.GetTempPath(), "quickpane.log"),
+                Text = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + " [" + level + "] {" + _sessionId + "} " + message
+            };
+            lock (Waiting)
+            {
+                Waiting.Add(line);
+                if (_writer == null)
+                {
+                    _writer = new Thread(WriteLoop) { IsBackground = true, Name = "QuickPaneLog" };
+                    _writer.Start();
+                }
             }
-            catch
+            Due.Set();
+        }
+
+        private static void WriteLoop()
+        {
+            while (true)
             {
-                // Logging must never crash the app. If even the fallback path fails, give up silently.
+                Due.WaitOne();
+                Flush();
+            }
+        }
+
+        /// <summary>Write the lines that are still waiting. The writing thread ends with the process, and the exit path
+        /// calls this last.</summary>
+        public static void Flush()
+        {
+            lock (Gate)
+            {
+                Line[] lines;
+                lock (Waiting)
+                {
+                    lines = Waiting.ToArray();
+                    Waiting.Clear();
+                }
+                for (int i = 0; i < lines.Length;)
+                {
+                    var file = lines[i].File;
+                    var text = new StringBuilder();
+                    for (; i < lines.Length && lines[i].File == file; i++) text.AppendLine(lines[i].Text);
+                    try { File.AppendAllText(file, text.ToString()); }
+                    catch
+                    {
+                        // Logging must never crash the app. Lines that cannot be written are left out.
+                    }
+                }
             }
         }
 

@@ -1,126 +1,105 @@
+// AppDefaultsSection.cs
+// Purpose: the App Folders section of a pane in a file dialog: the folder chosen for the app that opened it.
+// Reason: the place an app always works in is the first thing in reach when that app asks for a file.
+// Defines: AppDefaultsSection.
+// Doc: docs/notes/QuickPane/UI/AppDefaultsSection.cs.md
 using System;
+using System.IO;
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Media;
+using System.Windows.Threading;
 using QuickPane.Services;
 
 namespace QuickPane.UI
 {
-    /// <summary>
-    /// The folder you chose for the app whose dialog this pane is sitting in, offered before anything
-    /// else so the place that app always works in is the first thing in reach. Set it from any pane
-    /// folder's context menu. The pane only builds this section inside a dialog, because an Explorer
-    /// window is nobody's app.
-    /// </summary>
+    /// <summary>Set from any pane folder's right-click menu. The pane builds this section only inside a
+    /// dialog, because an Explorer window is nobody's app.</summary>
     internal sealed class AppDefaultsSection : UserControl
     {
-        private readonly StackPanel _root = new StackPanel();
+        private readonly SectionFrame _frame;
         private Action<string> _navigate;
         private string _app;
-        private bool _expanded = true;
-        private bool _wired;
+        private bool _wired, _detached;
 
         public AppDefaultsSection()
         {
+            var root = new StackPanel();
             Focusable = false;
-            Content = _root;
-            Unloaded += (s, e) => Detach();
+            Content = root;
+            _frame = new SectionFrame(root, "appdefaults", "App Folders", FillRows);
+            // Windows theme changes unload a pane's content and load it again.
+            Loaded += (s, e) => { if (!_wired) { Wire(); OnChanged(); } };
+            Unloaded += (s, e) => Unwire();
         }
 
         private void Wire()
         {
-            if (_wired) return;
+            if (_wired || _detached || App.AppDefaults == null) return;
             _wired = true;
-            if (App.AppDefaults != null) App.AppDefaults.Changed += OnChanged;
+            App.AppDefaults.Changed += OnChanged;
         }
 
-        /// <summary>Release subscriptions. Called by the pane, because a pane hosted in an HwndSource
-        /// never raises Unloaded.</summary>
-        public void Detach()
+        private void Unwire()
         {
             if (!_wired) return;
             _wired = false;
-            if (App.AppDefaults != null) App.AppDefaults.Changed -= OnChanged;
+            App.AppDefaults.Changed -= OnChanged;
+        }
+
+        /// <summary>Release this section for good. Called by the pane, because a pane hosted in an
+        /// HwndSource never raises Unloaded. A redraw that is still queued finds the section detached and
+        /// does nothing.</summary>
+        public void Detach()
+        {
+            _detached = true;
+            Unwire();
         }
 
         private void OnChanged()
         {
-            if (_navigate == null) return;
-            Dispatcher.BeginInvoke(new Action(() => Build(_navigate, _app)),
-                System.Windows.Threading.DispatcherPriority.Background);
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (_detached || _app == null) return;
+                _frame.Refresh();
+                var pane = SidebarControl.Owning(this);
+                if (pane != null) pane.RowsChanged();
+            }), DispatcherPriority.Loaded);
         }
 
         public void Build(Action<string> navigate, string app)
         {
+            if (_detached) return;
             _navigate = navigate;
             _app = app;
             Wire();
-            _root.Children.Clear();
-            if (App.AppDefaults == null || string.IsNullOrEmpty(app)) return;
-
-            var items = new StackPanel();
-            RotateTransform chevron = null;
-            TextBlock label;
-            _expanded = UiState.GetExpanded("section:appdefaults");
-            var header = UiHelpers.BuildHeader(
-                RecentsSection.SectionTitle("appdefaults", "App Folders"),
-                () =>
-                {
-                    _expanded = !_expanded;
-                    UiState.SetExpanded("section:appdefaults", _expanded);
-                    UiHelpers.ToggleExpand(items, chevron, _expanded);
-                },
-                () => RecentsSection.RenameSectionPrompt("appdefaults", "App Folders"),
-                out chevron, out label);
-            header.ContextMenu = RecentsSection.SectionMenu("appdefaults", "App Folders");
-
-            var folder = App.AppDefaults.For(app);
-            if (!string.IsNullOrEmpty(folder)) items.Children.Add(Row(app, folder, true));
-            else items.Children.Add(Hint("Right-click a folder and choose \"Always start " + app + " here\""));
-
-            if (_expanded) chevron.Angle = 90;
-            else { items.Visibility = Visibility.Collapsed; items.MaxHeight = 0; }
-
-            _root.Children.Add(header);
-            _root.Children.Add(items);
+            _frame.Refresh();
         }
 
-        private FolderItem Row(string app, string folder, bool emphasize)
-        {
-            var fi = new FolderItem();
-            fi.Bind(Leaf(folder), folder, true);
-            fi.ToolTip = folder;
-            if (emphasize) fi.FontWeight = FontWeights.SemiBold;
-            var captured = folder;
-            fi.Clicked += () => { if (_navigate != null) _navigate(captured); };
+        internal void SetSearching(bool searching) { _frame.SetSearching(searching); }
 
-            var menu = new ContextMenu();
-            var clear = new MenuItem { Header = "Forget this folder for " + app };
-            clear.Click += (s, e) => App.AppDefaults.Remove(app);
-            menu.Items.Add(clear);
-            fi.ContextMenu = menu;
-            return fi;
+        private void FillRows()
+        {
+            _frame.Items.Children.Clear();
+            var folder = App.AppDefaults == null ? null : App.AppDefaults.For(_app);
+            _frame.Items.Children.Add(string.IsNullOrEmpty(folder)
+                ? (UIElement)UiHelpers.MakeHint("Right-click a folder and choose \"Always start " + _app + " here\"")
+                : Row(folder));
         }
 
-        private static TextBlock Hint(string text)
+        private FolderItem Row(string folder)
         {
-            return new TextBlock
+            var row = new FolderItem();
+            var name = Path.GetFileName(folder);
+            row.Bind(string.IsNullOrEmpty(name) ? folder : name, folder, true);
+            row.FontWeight = FontWeights.SemiBold;
+            row.Clicked += () => _navigate(folder);
+            UiHelpers.MenuOnOpen(row, menu =>
             {
-                Text = text,
-                FontSize = 11,
-                Opacity = 0.6,
-                Margin = new Thickness(14, 2, 8, 4),
-                TextWrapping = TextWrapping.Wrap,
-                Foreground = UiHelpers.AppBrush("TextSecondary")
-            };
-        }
-
-        private static string Leaf(string path)
-        {
-            if (string.IsNullOrEmpty(path)) return "";
-            var t = path.TrimEnd('\\');
-            int i = t.LastIndexOf('\\');
-            return i >= 0 && i < t.Length - 1 ? t.Substring(i + 1) : t;
+                var clear = new MenuItem { Header = "Forget this folder for " + _app };
+                clear.Click += (s, e) => App.AppDefaults.Remove(_app);
+                menu.Items.Add(clear);
+            });
+            return row;
         }
     }
 }

@@ -1,3 +1,8 @@
+// DropLineAdorner.cs
+// Purpose: the line that shows where a dragged row lands.
+// Reason: the line is drawn over the rows, and they stay where they are during the drag.
+// Defines: DropLineAdorner.
+// Doc: docs/notes/QuickPane/UI/DropLineAdorner.cs.md
 using System.Windows;
 using System.Windows.Documents;
 using System.Windows.Media;
@@ -14,11 +19,7 @@ namespace QuickPane.UI
         public DropLineAdorner(UIElement adorned) : base(adorned)
         {
             IsHitTestVisible = false;
-            var color = (Application.Current != null
-                ? Application.Current.TryFindResource("AccentBrush") as SolidColorBrush
-                : null) ?? new SolidColorBrush(Color.FromRgb(0x00, 0x78, 0xD4));
-            _pen = new Pen(new SolidColorBrush(color.Color), 2);
-            _pen.Freeze();
+            _pen = new Pen(UiHelpers.AppBrush("AccentBrush"), 2);
         }
 
         public void Update(double y)

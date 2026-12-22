@@ -1,5 +1,84 @@
 # Changelog
 
+## [3.13.0] - 2026-12-21
+
+### Added
+- Recent has the tabs All, Folders and Files.
+- Middle-clicking a folder opens it in a new tab of the same Explorer window on Windows 11, and its right-click menu has "Open in new tab".
+- "Copy to profile" and "Move to profile" on a group's right-click menu.
+- The sidebar width, the recents count and the SSH port can be typed in Settings.
+- "Always start {app} here" on the right-click menu of pins, recent folders and drives inside a file dialog.
+- Holding a dragged item at the end of a tab row scrolls the row.
+- Open folder rows in the pane follow folders that are created, renamed or deleted in Explorer.
+- The pane, Settings and QuickPane's other windows have the colors of a Windows contrast theme.
+- Buttons, text boxes and folder rows have names for screen readers.
+- The pane and Settings show a line of text when a groups folder cannot be read.
+- The Files tab shows a line of text when Windows records no opened files.
+
+### Changed
+- The pane inside a Save or Open dialog takes its room from the dialog's own width.
+- Recent is sorted by time.
+- Folder trees in the pane follow Explorer's name order and its setting for hidden items.
+- The order of Recent Apps stays the same while the pointer is over the list.
+- SSH connections are made in the background, and a failed one shows the reason.
+
+### Fixed
+
+#### Speed
+- Creating, renaming, moving and deleting groups, tabs and pins runs without freezing the pane or Explorer.
+- Folders dropped on the pane are visible immediately.
+- New Explorer windows open together with their pane.
+- Save and Open dialogs show the pane faster.
+- The pane stays responsive while a network share is offline, a large copy runs or a program is busy.
+- QuickPane stays fast after many windows and dialogs have been opened and closed.
+- QuickPane starts and switches profiles without a wait while a groups folder is offline.
+
+#### Explorer windows
+- On Windows 10, the folder view stays beside the pane while a border of the window is dragged.
+- The folder view of every new window is placed beside the pane.
+- The scroll bar of the pane can be dragged at its full width.
+- The resize edge of a reserved desktop dock is free beside a maximized window.
+- The gear and coffee buttons light up under the pointer.
+
+#### Save and Open dialogs
+- Dialogs open at the size they were left at.
+- Save and Open dialogs are free of flicker while they are resized or folded.
+- The Save, Open and Cancel buttons stay in view beside the inside pane.
+- Clicking a folder in the pane navigates Select Folder dialogs.
+- Dialogs that are resized, hidden and shown again, or moved to a monitor with another scale are laid out correctly with the pane inside.
+
+#### Groups, tabs and pins
+- Clicking a pinned folder opens it in the active tab of a Windows 11 Explorer window.
+- A tab row stays where it was scrolled to, and a chosen or added tab is shown whole.
+- Group and tab names stay intact when groups are moved quickly.
+- Dragged pins and tabs are placed at the line shown.
+- The active tab and the collapsed state of a group stay with it when it is moved or renamed.
+- Renaming a group, tab or pin can change capitals alone.
+- A pin is dimmed when its folder is deleted or renamed, until the folder is back.
+- New groups are added to the profile they were made in.
+- Clicking to close an open menu leaves the row or header under the pointer alone.
+
+#### Recent, search and drives
+- Recent lists files next to opened folders.
+- "Remove from recents" removes items that are in Windows' own list as well.
+- Folders deleted in Explorer are taken off the Recent list.
+- Recent Apps leaves out installers and programs that were removed from the disk.
+- The recents count follows the active profile.
+- The search box filters the pane it is in, and rows added during a search.
+- The drive list follows added and removed drives in every pane mode.
+
+#### Settings, log and scripts
+- Settings files saved with a byte order mark are read, and an unreadable file is saved as settings-unreadable.json.
+- Removing a profile leaves the active one selected, and profiles with the same name have separate groups folders.
+- The text boxes in Settings, the rename window and the "Pin to Quick Pane" window have the colors of the theme.
+- A groups folder can be pasted into Settings with quotes around it.
+- The pane follows every change between dark and light mode.
+- The desktop dock stays in place while it reserves the screen edge.
+- "Restart QuickPane" in the tray menu starts the new copy every time.
+- The log reports a crash only after a real one.
+- Install.ps1 and Uninstall.ps1 close a running copy before they change its files.
+- The installer allows Windows 11 on Arm.
+
 ## [3.12.0] - 2026-11-15
 
 ### Added

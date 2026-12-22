@@ -25,6 +25,9 @@ namespace QuickPane.Explorer
     /// </summary>
     internal sealed class AppBarHost : IDisposable
     {
+        // The invisible frame of a maximized window: 8 units at 100% scale, and less at higher ones.
+        private const double FrameDip = 8;
+
         private readonly bool _autoHide;
         private readonly bool _allDesktops;
         private Window _window;
@@ -43,8 +46,8 @@ namespace QuickPane.Explorer
 
         public void Start()
         {
-            bool dark = App.Theme != null && App.Theme.IsDark;
             _sidebar = new SidebarControl();
+            if (!_autoHide) _sidebar.ClearRightEdge(FrameDip);
             _sidebar.Attach(NavigateOrOpen); // navigate the active Explorer, or open a new one
             _sidebar.TitleToggle = () =>
             {
@@ -62,13 +65,13 @@ namespace QuickPane.Explorer
                 ShowInTaskbar = false,
                 Topmost = _autoHide, // overlay when auto-hiding; reserved mode does not need topmost
                 Title = "QuickPane",
-                Background = new SolidColorBrush(dark ? Color.FromRgb(0x20, 0x20, 0x20) : Color.FromRgb(0xF3, 0xF3, 0xF3)),
                 Content = _sidebar,
                 Left = wa.Left,
                 Top = wa.Top,
                 Height = wa.Height,
                 Width = _autoHide ? 1 : WidthDip()
             };
+            _window.SetResourceReference(Window.BackgroundProperty, "PaneBase");
             App.Theme?.AttachWindow(_window);
             _window.SourceInitialized += OnSourceInitialized;
             _window.Closed += (s, e) => RemoveAppBar();
@@ -203,7 +206,7 @@ namespace QuickPane.Explorer
         {
             if (_handle == IntPtr.Zero) return;
             int width = WidthPx();
-            NM.RECT wa; GetWorkArea(out wa);
+            var screen = NM.MonitorAreaFor(_handle);
 
             var abd = new NM.APPBARDATA
             {
@@ -211,9 +214,9 @@ namespace QuickPane.Explorer
                 hWnd = _handle,
                 uEdge = NM.ABE_LEFT
             };
-            // Reserve against the monitor the dock occupies, so a second screen gets a strip of the
-            // right height in the right place instead of the primary screen's geometry.
-            abd.rc.Left = wa.Left; abd.rc.Top = wa.Top; abd.rc.Right = wa.Left + width; abd.rc.Bottom = wa.Bottom;
+            // The edge of the monitor the dock is on. Windows moves the strip out of the way of the taskbar and
+            // of other docks. The work area is no use here: the dock's own strip is already missing from it.
+            abd.rc.Left = screen.Left; abd.rc.Top = screen.Top; abd.rc.Right = screen.Left + width; abd.rc.Bottom = screen.Bottom;
             NM.SHAppBarMessage(NM.ABM_QUERYPOS, ref abd);
             abd.rc.Right = abd.rc.Left + width;
             NM.SHAppBarMessage(NM.ABM_SETPOS, ref abd);
@@ -269,9 +272,9 @@ namespace QuickPane.Explorer
             App.Recents?.RecordNavigation(path);
             // If an Explorer window is open, change its location; otherwise open a new one. After the
             // new window opens it becomes the active Explorer, so the next click navigates it. The
-            // COM navigation runs on the worker because it blocks for as long as Explorer is busy.
+            // COM navigation blocks for as long as Explorer is busy.
             var last = _lastExplorer;
-            WorkQueue.Post(() =>
+            WorkQueue.PostNavigation(() =>
             {
                 if (last != IntPtr.Zero && NM.IsWindow(last) && ExplorerNavigator.Navigate(last, path))
                 {

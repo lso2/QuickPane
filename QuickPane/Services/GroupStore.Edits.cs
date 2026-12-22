@@ -1,380 +1,345 @@
 // GroupStore.Edits.cs
-// Purpose: edits to the active profile's groups, tabs and pins: create, rename, move, reorder, delete.
-// Reason: every edit writes folders or .lnk files and then rescans; loading and cross-profile moves are separate files.
+// Purpose: edits to groups, tabs and pins: create, rename, move, reorder, delete.
+// Reason: every edit works on the folders as they are when its turn comes, and is followed by 1 scan.
 // Defines: GroupStore (partial): group, tab and pin edits.
 // Doc: docs/notes/QuickPane/Services/GroupStore.Edits.cs.md
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Runtime.InteropServices;
 using System.Linq;
-using System.Text.RegularExpressions;
-using System.Threading;
 using QuickPane.Models;
-using NM = QuickPane.Interop.NativeMethods;
 
 namespace QuickPane.Services
 {
+    /// <summary>
+    /// The public edits return at once and run on the groups thread. The panes redraw through GroupsChanged
+    /// a few milliseconds later.
+    /// </summary>
     public partial class GroupStore
     {
-        // ---- group display name ----------------------------------------------
-        public static string DisplayName(PinnedGroup g)
+        /// <summary>The folder of the tab that was last added, moved or renamed. The strip it is in shows it
+        /// whole.</summary>
+        public string EditedTab { get { return _editedTab; } }
+
+        private volatile string _editedTab;
+
+        // Long names make paths that Windows refuses. A pin's path has 3 names in it and the groups folder in front.
+        private const int MaxName = 60;
+
+        private void Edit(string what, Action change)
         {
-            if (g == null) return "";
-            if (g.Tabs.Count == 1) return g.Tabs[0].Name;
-            return string.Join(" / ", g.Tabs.Select(t => t.Name));
+            WorkQueue.PostGroups(() =>
+            {
+                bool onOwnDisk = PathStatus.IsLocalDisk(Root);
+                lock (_disk)
+                {
+                    try { change(); }
+                    catch (Exception ex) { Log.Error(what + " failed", ex); }
+                    if (onOwnDisk) Scan();
+                }
+                if (onOwnDisk) Report();
+                else PostScan(Rescan);
+            });
         }
 
-        // ---- active tab ------------------------------------------------------
-        public void SetActiveTab(PinnedGroup group, int index)
+        /// <summary>What a group is called on screen: its tab's name, or all of them.</summary>
+        public static string DisplayName(PinnedGroup g)
         {
-            if (group == null) return;
-            if (index < 0) index = 0;
-            if (index >= group.Tabs.Count) index = group.Tabs.Count - 1;
-            group.ActiveTab = index;
-            _activeTabs[group.FolderPath] = index;
+            return g == null ? "" : string.Join(" / ", g.Tabs.Select(t => t.Name));
         }
 
         // ---- groups ----------------------------------------------------------
-        public PinnedGroup CreateGroup(string name)
+
+        /// <summary>Add a group at the end, with a first tab of the same name and any pins given.</summary>
+        public void CreateGroup(string name, params string[] targets)
         {
-            name = Sanitize(name);
-            if (string.IsNullOrWhiteSpace(name)) name = "Group";
-            int order = NextGroupOrder();
-            var folder = Path.Combine(Root, order.ToString("00") + "_" + name);
-            Directory.CreateDirectory(folder);
-            Directory.CreateDirectory(Path.Combine(folder, "01_" + name)); // first tab
-            ScanOnce();
-            RaiseChanged();
-            return _groups.FirstOrDefault(g => string.Equals(g.FolderPath, folder, StringComparison.OrdinalIgnoreCase));
+            var root = Root; // another profile can be active when the targets have been read
+            PrepareThenEdit("create group", targets, pins => WritePins(NewGroup(root, name), pins, null));
         }
 
-        public PinnedGroup CreateGroupAfter(PinnedGroup reference, string name)
+        /// <summary>Add a group below another one.</summary>
+        public void CreateGroupAfter(PinnedGroup reference, string name)
         {
-            var created = CreateGroup(name);
-            if (created == null || reference == null) return created;
-            var ordered = _groups.Where(g => !ReferenceEquals(g, created)).ToList();
-            int idx = ordered.FindIndex(g => string.Equals(g.FolderPath, reference.FolderPath, StringComparison.OrdinalIgnoreCase));
-            if (idx < 0) return created;
-            ordered.Insert(idx + 1, created);
-            ReorderGroups(ordered);
-            return _groups.FirstOrDefault(g => string.Equals(DisplayName(g), Sanitize(name), StringComparison.OrdinalIgnoreCase)) ?? created;
+            Edit("create group", () =>
+            {
+                var after = Now(reference);
+                var root = Path.GetDirectoryName(after);
+                var created = Path.GetDirectoryName(NewGroup(root, name));
+                PlaceAfter(root, created, after);
+            });
+        }
+
+        // Returns the folder of the new group's first tab.
+        private static string NewGroup(string root, string name)
+        {
+            name = Clean(name);
+            if (name.Length == 0) name = "Group";
+            return NewFolder(NewFolder(root, name), name);
         }
 
         public void DeleteGroup(PinnedGroup group)
         {
-            Try(() => Recycle(group.FolderPath));
+            Edit("delete group", () => Recycle(Now(group)));
         }
 
+        /// <summary>Rename a group with 1 tab. The tab carries the name on screen, and the folder follows it.</summary>
         public void RenameGroup(PinnedGroup group, string newName)
         {
-            // A single-tab group renames its tab; the folder label is kept in sync.
-            if (group.Tabs.Count == 1)
+            Edit("rename group", () =>
             {
-                RenameTab(group.Tabs[0], newName);
-                RenameGroupFolder(group, newName);
-            }
-            else RenameGroupFolder(group, newName);
-        }
-
-        private void RenameGroupFolder(PinnedGroup group, string newName)
-        {
-            Try(() =>
-            {
-                newName = Sanitize(newName);
-                if (string.IsNullOrWhiteSpace(newName)) return;
-                var parent = Path.GetDirectoryName(group.FolderPath);
-                var dest = Path.Combine(parent, group.Order.ToString("00") + "_" + newName);
-                if (!string.Equals(dest, group.FolderPath, StringComparison.OrdinalIgnoreCase))
-                    Directory.Move(group.FolderPath, dest);
+                if (group.Tabs.Count == 1 && !group.Tabs[0].IsGroupFolder) SetName(Now(group.Tabs[0]), newName, false);
+                SetName(Now(group), newName, false);
             });
         }
 
         public void MoveGroup(PinnedGroup group, int delta)
         {
-            var ordered = _groups.ToList();
-            int idx = ordered.FindIndex(g => ReferenceEquals(g, group));
-            int dest = idx + delta;
-            if (idx < 0 || dest < 0 || dest >= ordered.Count) return;
-            ordered.RemoveAt(idx); ordered.Insert(dest, group);
-            ReorderGroups(ordered);
+            Edit("move group", () => Shift(Now(group), delta, false));
         }
 
-        public void ReorderGroups(List<PinnedGroup> ordered)
+        /// <summary>Put a group above or below another one.</summary>
+        public void PlaceGroup(PinnedGroup group, PinnedGroup target, bool after)
         {
-            try
+            Edit("move group", () =>
             {
-                var parent = Root;
-                var plan = new List<Tuple<string, string, string>>();
-                for (int i = 0; i < ordered.Count; i++)
-                {
-                    var g = ordered[i];
-                    plan.Add(Tuple.Create(g.FolderPath,
-                        Path.Combine(parent, "~ord~" + Guid.NewGuid().ToString("N")),
-                        Path.Combine(parent, (i + 1).ToString("00") + "_" + g.Name)));
-                }
-                TwoPhaseRename(plan, isDir: true);
-            }
-            catch (Exception ex) { Log.Error("ReorderGroups failed", ex); }
-            ScanOnce(); RaiseChanged();
+                var path = Now(group);
+                var root = Path.GetDirectoryName(path);
+                if (after) { PlaceAfter(root, path, Now(target)); return; }
+                var all = Folders(root);
+                Place(all, FolderEntry(path), Now(target));
+                Arrange(root, all, false);
+            });
         }
 
-        // Move every tab of source into dest, then delete source (drag a group onto a group).
+        private void PlaceAfter(string root, string path, string reference)
+        {
+            var all = Folders(root);
+            int next = IndexOf(all, reference) + 1;
+            Place(all, FolderEntry(path), next > 0 && next < all.Count ? all[next].Path : null);
+            Arrange(root, all, false);
+        }
+
+        /// <summary>Move every tab of a group into another one (drag a group onto a group).</summary>
         public void MergeGroups(PinnedGroup source, PinnedGroup dest)
         {
-            Try(() =>
+            Edit("merge groups", () =>
             {
-                if (source == null || dest == null || ReferenceEquals(source, dest)) return;
-                int order = NextTabOrder(dest.FolderPath);
-                foreach (var tab in source.Tabs.ToList())
-                {
-                    var destPath = UniqueDir(dest.FolderPath, order++, tab.Name);
-                    if (Directory.Exists(tab.FolderPath)) Directory.Move(tab.FolderPath, destPath);
-                }
-                if (Directory.Exists(source.FolderPath)) Directory.Delete(source.FolderPath, true);
+                var from = Now(source);
+                var into = Now(dest);
+                if (SamePath(from, into)) return;
+                var all = Folders(into);
+                if (source.Tabs[0].IsGroupFolder) all.Add(FolderEntry(from));
+                else all.AddRange(Folders(from));
+                Arrange(into, all, false);
+                _editedTab = Now(source.Tabs[0]);
+                if (Directory.Exists(from)) Recycle(from);
             });
         }
 
         // ---- tabs ------------------------------------------------------------
-        public PinnedTab AddTab(PinnedGroup group, string name)
+
+        public void AddTab(PinnedGroup group, string name)
         {
-            name = Sanitize(name);
-            if (string.IsNullOrWhiteSpace(name)) name = "Tab";
-            int order = NextTabOrder(group.FolderPath);
-            var dir = UniqueDir(group.FolderPath, order, name);
-            Directory.CreateDirectory(dir);
-            ScanOnce(); RaiseChanged();
-            return _groups.SelectMany(g => g.Tabs).FirstOrDefault(t => string.Equals(t.FolderPath, dir, StringComparison.OrdinalIgnoreCase));
+            Edit("add tab", () =>
+            {
+                if (group.Tabs[0].IsGroupFolder) TabFolder(group.Tabs[0]); // the empty tab on screen stays
+                name = Clean(name);
+                _editedTab = NewFolder(Now(group), name.Length == 0 ? "Tab" : name);
+            });
         }
 
         public void RenameTab(PinnedTab tab, string newName)
         {
-            Try(() =>
+            Edit("rename tab", () =>
             {
-                newName = Sanitize(newName);
-                if (string.IsNullOrWhiteSpace(newName) || tab == null) return;
-                if (IsGroupFolder(tab.FolderPath)) return; // implicit empty tab, nothing on disk yet
-                var parent = Path.GetDirectoryName(tab.FolderPath);
-                var dest = Path.Combine(parent, tab.Order.ToString("00") + "_" + newName);
-                if (!string.Equals(dest, tab.FolderPath, StringComparison.OrdinalIgnoreCase))
-                    Directory.Move(tab.FolderPath, dest);
+                SetName(Now(tab), newName, false);
+                _editedTab = Now(tab);
             });
         }
 
+        /// <summary>Delete a tab with its pins. The last tab takes its group along.</summary>
         public void DeleteTab(PinnedGroup group, PinnedTab tab)
         {
-            Try(() =>
+            Edit("delete tab", () => Recycle(Folders(Now(group)).Count <= 1 ? Now(group) : Now(tab)));
+        }
+
+        public void MoveTab(PinnedTab tab, int delta)
+        {
+            Edit("move tab", () =>
             {
-                if (group.Tabs.Count <= 1) { DeleteGroup(group); return; } // last tab: drop the group
-                // A deleted tab is sent to the Recycle Bin with its pins, through the same Recycle call as a deleted group.
-                Recycle(tab.FolderPath);
+                Shift(Now(tab), delta, false);
+                _editedTab = Now(tab);
             });
         }
 
-        public void MoveTab(PinnedGroup group, PinnedTab tab, int delta)
+        /// <summary>Put a tab in front of another one, or at the end of a group when that is null. The tab can
+        /// come from another group.</summary>
+        public void PlaceTab(PinnedTab tab, PinnedGroup dest, PinnedTab before)
         {
-            var ordered = group.Tabs.ToList();
-            int idx = ordered.FindIndex(t => ReferenceEquals(t, tab));
-            int dest = idx + delta;
-            if (idx < 0 || dest < 0 || dest >= ordered.Count) return;
-            ordered.RemoveAt(idx); ordered.Insert(dest, tab);
-            ReorderTabs(group, ordered);
-        }
-
-        public void ReorderTabs(PinnedGroup group, List<PinnedTab> ordered)
-        {
-            try
+            Edit("move tab", () =>
             {
-                var parent = group.FolderPath;
-                var plan = new List<Tuple<string, string, string>>();
-                for (int i = 0; i < ordered.Count; i++)
-                {
-                    var t = ordered[i];
-                    plan.Add(Tuple.Create(t.FolderPath,
-                        Path.Combine(parent, "~ord~" + Guid.NewGuid().ToString("N")),
-                        Path.Combine(parent, (i + 1).ToString("00") + "_" + t.Name)));
-                }
-                TwoPhaseRename(plan, isDir: true);
-            }
-            catch (Exception ex) { Log.Error("ReorderTabs failed", ex); }
-            ScanOnce(); RaiseChanged();
-        }
-
-        // Move a tab into another group as a tab (optionally at an index).
-        public void MoveTabToGroup(PinnedTab tab, PinnedGroup dest, int index = -1)
-        {
-            Try(() =>
-            {
-                if (tab == null || dest == null) return;
-                int order = NextTabOrder(dest.FolderPath);
-                var destPath = UniqueDir(dest.FolderPath, order, tab.Name);
-                if (Directory.Exists(tab.FolderPath)) Directory.Move(tab.FolderPath, destPath);
+                if (dest.Tabs[0].IsGroupFolder) TabFolder(dest.Tabs[0]);
+                var path = Now(tab);
+                var from = Path.GetDirectoryName(path);
+                var into = Now(dest);
+                var all = Folders(into);
+                Place(all, FolderEntry(path), before == null ? null : Now(before));
+                Arrange(into, all, false);
+                _editedTab = Now(tab);
+                if (Folders(from).Count == 0) Recycle(from); // that was the group's last tab
             });
         }
 
-        // Pull a tab out to become its own group at the end of the list (drag a tab to empty space).
-        public PinnedGroup MoveTabToNewGroup(PinnedGroup source, PinnedTab tab)
+        /// <summary>Make a tab a group of its own at the end of the list (drag a tab to empty space).</summary>
+        public void MoveTabToNewGroup(PinnedTab tab)
         {
-            PinnedGroup created = null;
-            Try(() =>
+            Edit("move tab to a new group", () =>
             {
-                if (tab == null) return;
-                int order = NextGroupOrder();
-                var groupDir = Path.Combine(Root, order.ToString("00") + "_" + tab.Name);
-                Directory.CreateDirectory(groupDir);
-                var tabDir = Path.Combine(groupDir, "01_" + tab.Name);
-                if (Directory.Exists(tab.FolderPath)) Directory.Move(tab.FolderPath, tabDir);
+                var path = Now(tab);
+                var root = Path.GetDirectoryName(Path.GetDirectoryName(path));
+                var name = FolderEntry(path).Name;
+                Rename(path, Numbered(NewFolder(root, name), 1, name, false));
             });
-            return created;
         }
 
         // ---- pins ------------------------------------------------------------
         // Pins may target folders or files; both are stored as ordinary .lnk shortcuts.
-        public void AddPin(PinnedGroup group, string targetPath)
+
+        public void AddPin(PinnedGroup group, string target) { AddPins(group.Active, new[] { target }, null); }
+        public void AddPin(PinnedTab tab, string target) { AddPins(tab, new[] { target }, null); }
+
+        /// <summary>Pin targets to a tab, in front of a pin or at the end when that is null.</summary>
+        public void AddPins(PinnedTab tab, string[] targets, PinnedFolder before)
         {
-            if (group == null) return;
-            AddPin(group.Active, targetPath);
+            PrepareThenEdit("add pins", targets,
+                pins => WritePins(TabFolder(tab), pins, before == null ? null : Now(before)));
         }
 
-        public void AddPin(PinnedTab tab, string targetPath)
+        /// <summary>Point a pin at another path. Its name and its place in the group stay.</summary>
+        public void SetPinTarget(PinnedFolder pin, string target)
         {
-            AddPins(tab, new[] { targetPath });
-        }
-
-        /// <summary>Pin several targets at once with a single rescan at the end.</summary>
-        public void AddPins(PinnedTab tab, System.Collections.Generic.IEnumerable<string> targetPaths)
-        {
-            try
+            PrepareThenEdit("edit pin path", new[] { target }, pins =>
             {
-                if (tab == null || targetPaths == null) return;
-                var dir = tab.FolderPath;
-                if (IsGroupFolder(dir)) // implicit empty tab, materialize a real subfolder
-                {
-                    dir = Path.Combine(dir, "01_" + (string.IsNullOrWhiteSpace(tab.Name) ? "Main" : tab.Name));
-                    Directory.CreateDirectory(dir);
-                }
-                int order = NextPinOrder(dir);
-                bool any = false;
-                foreach (var targetPath in targetPaths)
-                {
-                    if (string.IsNullOrEmpty(targetPath)) continue;
-                    string leaf = SafeLeaf(targetPath);
-                    string lnk = UniqueLink(dir, order++, leaf);
-                    ShellLink.Create(lnk, targetPath, leaf);
-                    any = true;
-                }
-                if (any) { ScanOnce(); RaiseChanged(); }
-            }
-            catch (Exception ex) { Log.Error("AddPin failed", ex); }
-        }
-
-        // Pin a target into a tab at a specific position, so a folder dropped on a line lands there.
-        public void AddPinAtIndex(PinnedTab tab, string targetPath, int index)
-        {
-            try
-            {
-                if (tab == null || string.IsNullOrEmpty(targetPath)) return;
-                var dir = tab.FolderPath;
-                if (IsGroupFolder(dir))
-                {
-                    dir = Path.Combine(dir, "01_" + (string.IsNullOrWhiteSpace(tab.Name) ? "Main" : tab.Name));
-                    Directory.CreateDirectory(dir);
-                }
-
-                var existing = Directory.GetFiles(dir, "*.lnk")
-                    .Select(p => { int o; string n; Split(Path.GetFileNameWithoutExtension(p), out o, out n); return new PinSort { Path = p, Order = o, Name = n }; })
-                    .OrderBy(x => x.Order).ThenBy(x => x.Name, StringComparer.CurrentCultureIgnoreCase)
-                    .ToList();
-
-                string leaf = SafeLeaf(targetPath);
-                string tmpNew = Path.Combine(dir, "~new~" + Guid.NewGuid().ToString("N") + ".lnk");
-                ShellLink.Create(tmpNew, targetPath, leaf);
-
-                var order = existing.Select(x => new PinSort { Path = x.Path, Name = x.Name }).ToList();
-                if (index < 0) index = 0;
-                if (index > order.Count) index = order.Count;
-                order.Insert(index, new PinSort { Path = tmpNew, Name = leaf });
-
-                var plan = new List<Tuple<string, string, string>>();
-                for (int i = 0; i < order.Count; i++)
-                {
-                    var o = order[i];
-                    plan.Add(Tuple.Create(o.Path,
-                        Path.Combine(dir, "~ord~" + Guid.NewGuid().ToString("N") + ".lnk"),
-                        Path.Combine(dir, (i + 1).ToString("000") + "_" + o.Name + ".lnk")));
-                }
-                TwoPhaseRename(plan, isDir: false);
-
-                ScanOnce(); RaiseChanged();
-            }
-            catch (Exception ex) { Log.Error("AddPinAtIndex failed", ex); }
-        }
-
-        private sealed class PinSort { public string Path; public int Order; public string Name; }
-
-        public void RemovePin(PinnedFolder folder)
-        {
-            Try(() => { if (File.Exists(folder.LinkPath)) File.Delete(folder.LinkPath); });
-        }
-
-        public void RenamePin(PinnedFolder folder, string newName)
-        {
-            Try(() =>
-            {
-                newName = Sanitize(newName);
-                if (string.IsNullOrWhiteSpace(newName)) return;
-                var dir = Path.GetDirectoryName(folder.LinkPath);
-                var dest = Path.Combine(dir, folder.Order.ToString("000") + "_" + newName + ".lnk");
-                if (!string.Equals(dest, folder.LinkPath, StringComparison.OrdinalIgnoreCase))
-                    File.Move(folder.LinkPath, dest);
+                if (pins.Count > 0) File.WriteAllBytes(Now(pin), pins[0].Contents);
             });
         }
 
-        public void MovePinToTab(PinnedFolder folder, PinnedTab dest)
+        public void RemovePin(PinnedFolder pin)
         {
-            Try(() =>
+            Edit("remove pin", () => File.Delete(Now(pin)));
+        }
+
+        public void RenamePin(PinnedFolder pin, string newName)
+        {
+            Edit("rename pin", () => SetName(Now(pin), newName, true));
+        }
+
+        public void MovePin(PinnedFolder pin, int delta)
+        {
+            Edit("move pin", () => Shift(Now(pin), delta, true));
+        }
+
+        public void MovePinToGroup(PinnedFolder pin, PinnedGroup dest) { PlacePin(pin, dest.Active, null); }
+
+        /// <summary>Put a pin in front of another one, or at the end of a tab when that is null. The pin can
+        /// come from another tab.</summary>
+        public void PlacePin(PinnedFolder pin, PinnedTab dest, PinnedFolder before)
+        {
+            Edit("move pin", () =>
             {
-                if (dest == null) return;
-                var dir = dest.FolderPath;
-                if (IsGroupFolder(dir)) { dir = Path.Combine(dir, "01_" + (string.IsNullOrWhiteSpace(dest.Name) ? "Main" : dest.Name)); Directory.CreateDirectory(dir); }
-                int order = NextPinOrder(dir);
-                var target = UniqueLink(dir, order, folder.DisplayName);
-                File.Move(folder.LinkPath, target);
+                var folder = TabFolder(dest);
+                var all = Pins(folder);
+                Place(all, PinEntry(Now(pin)), before == null ? null : Now(before));
+                Arrange(folder, all, true);
             });
         }
 
-        public void MovePinToGroup(PinnedFolder folder, PinnedGroup dest)
+        // Windows looks a target up while its shortcut is made, and waits when it is on a share that does not
+        // answer. That part runs with the checks for its drive, ahead of the edit.
+        private void PrepareThenEdit(string what, string[] targets, Action<List<Entry>> change)
         {
-            if (dest != null) MovePinToTab(folder, dest.Active);
-        }
-
-        public void MovePin(PinnedTab tab, PinnedFolder folder, int delta)
-        {
-            var ordered = tab.Items.ToList();
-            int idx = ordered.FindIndex(p => ReferenceEquals(p, folder));
-            int dest = idx + delta;
-            if (idx < 0 || dest < 0 || dest >= ordered.Count) return;
-            ordered.RemoveAt(idx); ordered.Insert(dest, folder);
-            ReorderPins(tab, ordered);
-        }
-
-        public void ReorderPins(PinnedTab tab, List<PinnedFolder> ordered)
-        {
-            try
+            var wanted = targets.Where(t => !string.IsNullOrWhiteSpace(t)).ToArray();
+            if (wanted.Length == 0) { Edit(what, () => change(new List<Entry>())); return; }
+            PathStatus.PostCheck(wanted[0], () =>
             {
-                var dir = tab.FolderPath;
-                var plan = new List<Tuple<string, string, string>>();
-                for (int i = 0; i < ordered.Count; i++)
-                {
-                    var p = ordered[i];
-                    plan.Add(Tuple.Create(p.LinkPath,
-                        Path.Combine(dir, "~ord~" + Guid.NewGuid().ToString("N") + ".lnk"),
-                        Path.Combine(dir, (i + 1).ToString("000") + "_" + p.DisplayName + ".lnk")));
-                }
-                TwoPhaseRename(plan, isDir: false);
-            }
-            catch (Exception ex) { Log.Error("ReorderPins failed", ex); }
-            ScanOnce(); RaiseChanged();
+                var pins = PreparePins(wanted);
+                Edit(what, () => change(pins));
+            });
+        }
+
+        private static List<Entry> PreparePins(IEnumerable<string> targets)
+        {
+            return targets.Select(t => new Entry { Name = LeafOf(t), Contents = ShellLink.Contents(t, LeafOf(t)) }).ToList();
+        }
+
+        private void WritePins(string tabFolder, List<Entry> pins, string before)
+        {
+            if (pins.Count == 0) return;
+            var all = Pins(tabFolder);
+            foreach (var pin in pins) Place(all, pin, before);
+            Arrange(tabFolder, all, true);
+        }
+
+        // ---- for the pin window, which closes right after its 1 edit -----------
+
+        public void AddPinNow(PinnedGroup group, string target)
+        {
+            lock (_disk) WritePins(TabFolder(group.Active), PreparePins(new[] { target }), null);
+        }
+
+        public void CreateGroupNow(string name, string target)
+        {
+            lock (_disk) WritePins(NewGroup(Root, name), PreparePins(new[] { target }), null);
+        }
+
+        // ---- helpers ---------------------------------------------------------
+
+        private void Shift(string path, int delta, bool pin)
+        {
+            var parent = Path.GetDirectoryName(path);
+            var all = pin ? Pins(parent) : Folders(parent);
+            int from = IndexOf(all, path), to = from + delta;
+            if (from < 0 || to < 0 || to >= all.Count) return;
+            var entry = all[from];
+            all.RemoveAt(from);
+            all.Insert(to, entry);
+            Arrange(parent, all, pin);
+        }
+
+        /// <summary>The folder of a tab. The tab of an empty group gets its folder here.</summary>
+        private string TabFolder(PinnedTab tab)
+        {
+            if (!tab.IsGroupFolder) return Now(tab);
+            var folder = Numbered(Now(tab), 1, tab.Name, false);
+            Directory.CreateDirectory(folder);
+            return folder;
+        }
+
+        /// <summary>Make a folder at the end of the ones in its parent.</summary>
+        private static string NewFolder(string parent, string name)
+        {
+            int highest = 0;
+            foreach (var e in Folders(parent))
+                if (e.Number != int.MaxValue) highest = Math.Max(highest, e.Number);
+            var folder = Numbered(parent, highest + 1, name, false);
+            Directory.CreateDirectory(folder);
+            return folder;
+        }
+
+        private static string LeafOf(string target)
+        {
+            var trimmed = target.TrimEnd('\\', '/');
+            var leaf = Clean(Path.GetFileName(trimmed));
+            return leaf.Length > 0 ? leaf : Clean(trimmed.Length > 0 ? trimmed : "Folder");
+        }
+
+        // A name that Windows accepts for a file or folder. It drops dots and spaces at the end by itself, and
+        // the folder would then be somewhere else than this app looks for it.
+        private static string Clean(string name)
+        {
+            var kept = new string((name ?? "").Where(c => !Path.GetInvalidFileNameChars().Contains(c)).ToArray()).Trim();
+            if (kept.Length > MaxName) kept = kept.Substring(0, MaxName);
+            return kept.TrimEnd('.', ' ');
         }
     }
 }

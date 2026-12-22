@@ -12,9 +12,9 @@ using QuickPane.Models;
 namespace QuickPane.Services
 {
     /// <summary>
-    /// Loads and saves settings.json. Writes are atomic (temp file then replace) so a crash or
-    /// Explorer close mid-write can never leave a truncated file. Raises Changed after every save
-    /// so open sidebars can react live with no Apply button.
+    /// Loads and saves settings.json. The file is written on a background thread, as a new file that takes
+    /// the old one's place, and a crash during a write leaves the old one intact. Changed is raised after
+    /// every save, and open sidebars react live with no Apply button.
     /// </summary>
     public sealed class SettingsStore
     {
@@ -40,6 +40,13 @@ namespace QuickPane.Services
 
         private readonly string _dir;
         private readonly string _file;
+        private readonly object _gate = new object();      // guards _toWrite, and is never held during a write
+        private readonly object _fileGate = new object();  // 1 write at a time
+        private byte[] _toWrite;       // the newest settings that are not in the file yet
+
+        /// <summary>Where a settings file that could not be read was kept, or null. The defaults are in use
+        /// then.</summary>
+        public string UnreadableCopy { get; private set; }
 
         public SettingsStore()
             : this(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "QuickPane"))
@@ -62,61 +69,96 @@ namespace QuickPane.Services
 
         public void Load()
         {
+            AppSettings loaded = null;
             try
             {
                 Directory.CreateDirectory(_dir);
-                if (File.Exists(_file))
-                {
-                    using (var fs = File.OpenRead(_file))
-                    {
-                        var ser = new DataContractJsonSerializer(typeof(AppSettings));
-                        Current = (AppSettings)ser.ReadObject(fs);
-                    }
-                }
-                if (Current == null) Current = AppSettings.CreateDefault();
-                Current.Normalize();
-                Current.LoadActiveToTop(); // the active profile is the source of truth at load
+                if (File.Exists(_file)) loaded = Read(_file);
             }
             catch (Exception ex)
             {
                 Log.Error("settings load failed, using defaults", ex);
-                Current = AppSettings.CreateDefault();
-                Current.Normalize();
-                Current.LoadActiveToTop();
+                KeepUnreadable();
             }
-
-            // Make sure the groups directory exists so the first run is not empty.
-            try { Directory.CreateDirectory(ExpandedGroupsPath); } catch (Exception ex) { Log.Error("create groups dir", ex); }
-
+            Use(loaded ?? AppSettings.CreateDefault());
             if (!File.Exists(_file)) Save(); // materialize defaults
+        }
+
+        // Editors save the file as UTF-8 with or without a byte order mark, or as UTF-16. ReadAllText takes
+        // all of them, and the JSON reader takes only plain UTF-8.
+        private static AppSettings Read(string file)
+        {
+            var text = File.ReadAllText(file);
+            if (BreaksOff(text)) throw new InvalidDataException("\"" + file + "\" ends before its last setting.");
+            using (var ms = new MemoryStream(Encoding.UTF8.GetBytes(text)))
+                return (AppSettings)new DataContractJsonSerializer(typeof(AppSettings)).ReadObject(ms);
+        }
+
+        // The JSON reader accepts a file that ends between 2 settings, and the ones after that point would be
+        // lost with the next save.
+        private static bool BreaksOff(string json)
+        {
+            int open = 0;
+            bool inString = false, escaped = false;
+            foreach (char c in json)
+            {
+                if (escaped) escaped = false;
+                else if (inString && c == '\\') escaped = true;
+                else if (c == '"') inString = !inString;
+                else if (!inString && (c == '{' || c == '[')) open++;
+                else if (!inString && (c == '}' || c == ']')) open--;
+            }
+            return open != 0 || inString;
+        }
+
+        private void Use(AppSettings settings)
+        {
+            Current = settings;
+            Current.Normalize();
+            Current.LoadActiveToTop(); // the active profile is the source of truth at load
+        }
+
+        // The next save writes the defaults over the file. The profiles and folders in it stay readable in
+        // the copy.
+        private void KeepUnreadable()
+        {
+            var copy = Path.Combine(_dir, "settings-unreadable.json");
+            try
+            {
+                File.Copy(_file, copy, true);
+                UnreadableCopy = copy;
+            }
+            catch (Exception ex) { Log.Error("keep the unreadable settings file", ex); }
         }
 
         public void Save()
         {
-            try
+            Current.SyncTopToActive(); // persist live top-level edits into the active profile first
+            Current.Normalize();
+            byte[] bytes;
+            using (var ms = new MemoryStream())
             {
-                Current.SyncTopToActive(); // persist live top-level edits into the active profile first
-                Current.Normalize();
-                Directory.CreateDirectory(_dir);
-                var tmp = _file + ".tmp";
-
-                using (var ms = new MemoryStream())
-                {
-                    var settings = new DataContractJsonSerializerSettings { };
-                    var ser = new DataContractJsonSerializer(typeof(AppSettings), settings);
-                    ser.WriteObject(ms, Current);
-                    var bytes = Indent(ms.ToArray());
-                    File.WriteAllBytes(tmp, bytes);
-                }
-
-                if (File.Exists(_file)) File.Replace(tmp, _file, null);
-                else File.Move(tmp, _file);
-
-                Changed?.Invoke(this, EventArgs.Empty);
+                new DataContractJsonSerializer(typeof(AppSettings)).WriteObject(ms, Current);
+                bytes = Indent(ms.ToArray());
             }
-            catch (Exception ex)
+            lock (_gate) _toWrite = bytes;
+            WorkQueue.Post(Flush);
+            var h = Changed;
+            if (h != null) h(this, EventArgs.Empty);
+        }
+
+        /// <summary>Write settings that are not in the file yet. Runs on a background thread after a save, and
+        /// on exit.</summary>
+        public void Flush()
+        {
+            lock (_fileGate)
             {
-                Log.Error("settings save failed", ex);
+                byte[] bytes;
+                lock (_gate) bytes = _toWrite;
+                if (bytes == null) return;
+                try { TextFile.Replace(_file, bytes); }
+                catch (Exception ex) { Log.Error("settings save failed", ex); return; }
+                lock (_gate) if (ReferenceEquals(_toWrite, bytes)) _toWrite = null;
             }
         }
 
@@ -124,6 +166,7 @@ namespace QuickPane.Services
         public void ExportTo(string path)
         {
             Save();
+            Flush();
             File.Copy(_file, path, true);
         }
 
@@ -131,16 +174,10 @@ namespace QuickPane.Services
         {
             try
             {
-                AppSettings loaded;
-                using (var fs = File.OpenRead(path))
-                {
-                    var ser = new DataContractJsonSerializer(typeof(AppSettings));
-                    loaded = (AppSettings)ser.ReadObject(fs);
-                }
+                var loaded = Read(path);
                 if (loaded == null) return false;
-                Current = loaded;
-                Current.Normalize();
-                Current.LoadActiveToTop();
+                Use(loaded);
+                SshfsService.Adopt(Current.SshProfiles);
                 Save();
                 ProfilesChanged?.Invoke(this, EventArgs.Empty);
                 return true;
@@ -175,10 +212,13 @@ namespace QuickPane.Services
             string safe = name.Trim();
             foreach (var c in Path.GetInvalidFileNameChars()) safe = safe.Replace(c.ToString(), string.Empty);
             if (string.IsNullOrWhiteSpace(safe)) safe = "Profile" + (Current.Profiles.Count + 1);
+            var folder = GroupsFolderFor(safe);
+            for (int n = 2; Current.Profiles.Exists(x => string.Equals(x.GroupsPath, folder, StringComparison.OrdinalIgnoreCase)); n++)
+                folder = GroupsFolderFor(safe + " (" + n + ")");
             var p = new Profile
             {
                 Name = name.Trim(),
-                GroupsPath = @"%APPDATA%\QuickPane\Profiles\" + safe + @"\Groups",
+                GroupsPath = folder,
                 RecentsMaxCount = 15,
                 SidebarWidthPx = 220
             };
@@ -188,11 +228,20 @@ namespace QuickPane.Services
             return p;
         }
 
+        private static string GroupsFolderFor(string name)
+        {
+            return @"%APPDATA%\QuickPane\Profiles\" + name + @"\Groups";
+        }
+
+        /// <summary>Remove a profile. The active one stays active. Removing the active one itself shows the
+        /// profile that takes its place in the list.</summary>
         public void RemoveProfile(int index)
         {
             if (Current.Profiles == null || Current.Profiles.Count <= 1) return; // always keep one
             if (index < 0 || index >= Current.Profiles.Count) return;
+            Current.SyncTopToActive();
             Current.Profiles.RemoveAt(index);
+            if (index < Current.ActiveProfileIndex) Current.ActiveProfileIndex--;
             if (Current.ActiveProfileIndex >= Current.Profiles.Count) Current.ActiveProfileIndex = Current.Profiles.Count - 1;
             Current.LoadActiveToTop();
             Save();
@@ -212,44 +261,32 @@ namespace QuickPane.Services
         // hand-editable, which matters because groupsPath is meant to be user editable.
         private static byte[] Indent(byte[] compact)
         {
-            try
+            var sb = new StringBuilder();
+            int depth = 0;
+            bool inString = false, escaped = false;
+            foreach (char c in Encoding.UTF8.GetString(compact))
             {
-                var s = Encoding.UTF8.GetString(compact);
-                var sb = new StringBuilder();
-                int depth = 0;
-                bool inStr = false;
-                for (int i = 0; i < s.Length; i++)
+                if (inString)
                 {
-                    char c = s[i];
-                    if (c == '"' && (i == 0 || s[i - 1] != '\\')) inStr = !inStr;
-                    if (inStr) { sb.Append(c); continue; }
-                    switch (c)
-                    {
-                        case '{':
-                        case '[':
-                            sb.Append(c).Append('\n').Append(new string(' ', ++depth * 2));
-                            break;
-                        case '}':
-                        case ']':
-                            sb.Append('\n').Append(new string(' ', --depth * 2)).Append(c);
-                            break;
-                        case ',':
-                            sb.Append(c).Append('\n').Append(new string(' ', depth * 2));
-                            break;
-                        case ':':
-                            sb.Append(": ");
-                            break;
-                        default:
-                            sb.Append(c);
-                            break;
-                    }
+                    sb.Append(c);
+                    if (escaped) escaped = false;
+                    else if (c == '\\') escaped = true;
+                    else if (c == '"') inString = false;
+                    continue;
                 }
-                return Encoding.UTF8.GetBytes(sb.ToString());
+                switch (c)
+                {
+                    case '"': sb.Append(c); inString = true; break;
+                    case '{':
+                    case '[': sb.Append(c).Append('\n').Append(' ', ++depth * 2); break;
+                    case '}':
+                    case ']': sb.Append('\n').Append(' ', --depth * 2).Append(c); break;
+                    case ',': sb.Append(c).Append('\n').Append(' ', depth * 2); break;
+                    case ':': sb.Append(": "); break;
+                    default: sb.Append(c); break;
+                }
             }
-            catch
-            {
-                return compact;
-            }
+            return Encoding.UTF8.GetBytes(sb.ToString());
         }
     }
 }

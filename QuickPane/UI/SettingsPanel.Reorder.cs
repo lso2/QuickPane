@@ -1,7 +1,7 @@
 // SettingsPanel.Reorder.cs
-// Purpose: drag reordering of sections and groups in Settings, with the live gap and the drag ghost.
+// Purpose: drag reordering of the rows in Settings, with the live gap and the drag ghost.
 // Reason: one area of the Settings window per file, each under 30KB.
-// Defines: SettingsPanel (partial): live reordering, BuildSectionRow, BuildGroupsManager, MakeReorderable, ghost and reorder helpers.
+// Defines: SettingsPanel (partial): live reordering, BuildSectionRow, ghost helpers.
 // Doc: docs/notes/QuickPane/UI/SettingsPanel.Reorder.cs.md
 using System;
 using System.Collections.Generic;
@@ -160,6 +160,7 @@ namespace QuickPane.UI
             grid.Children.Add(grip);
 
             var cb = new CheckBox { IsChecked = sec.Visible, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(6, 0, 0, 0) };
+            System.Windows.Automation.AutomationProperties.SetName(cb, Friendly(sec.Type));
             cb.Checked += (a, b) => { sec.Visible = true; _settings.Save(); };
             cb.Unchecked += (a, b) => { sec.Visible = false; _settings.Save(); };
             Grid.SetColumn(cb, 1);
@@ -198,105 +199,7 @@ namespace QuickPane.UI
             return grid;
         }
 
-        // ---- groups ----
-        private void BuildGroupsManager()
-        {
-            if (App.Groups == null) return;
-
-            foreach (var group in App.Groups.Groups)
-            {
-                var g = group;
-                var grid = new Grid { Margin = new Thickness(0, 2, 0, 2), Background = Brushes.Transparent };
-                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-                var grip = Grip();
-                Grid.SetColumn(grip, 0);
-                grid.Children.Add(grip);
-
-                var name = new TextBlock
-                {
-                    Text = GroupStore.DisplayName(g),
-                    FontSize = 12,
-                    Margin = new Thickness(8, 0, 0, 0),
-                    VerticalAlignment = VerticalAlignment.Center,
-                    TextTrimming = TextTrimming.CharacterEllipsis,
-                    Foreground = UiHelpers.AppBrush("TextPrimary")
-                };
-                Grid.SetColumn(name, 1);
-                grid.Children.Add(name);
-
-                var del = TextButton("✕"); // multiplication x
-                del.ToolTip = "Delete group";
-                del.Click += (a, b) =>
-                {
-                    int count = g.Tabs.Sum(t => t.Items.Count);
-                    if (count > 0)
-                    {
-                        var r = WinForms.MessageBox.Show(
-                            "Delete \"" + GroupStore.DisplayName(g) + "\" and its " + count + " pin(s)?",
-                            "QuickPane", WinForms.MessageBoxButtons.YesNo, WinForms.MessageBoxIcon.Warning);
-                        if (r != WinForms.DialogResult.Yes) return;
-                    }
-                    App.Groups.DeleteGroup(g);
-                    BuildUI();
-                };
-                Grid.SetColumn(del, 2); grid.Children.Add(del);
-
-                MakeReorderable(grid, grid, "QpGroupRow", g.FolderPath, ReorderGroupsByPath);
-                Host.Children.Add(grid);
-            }
-
-            var add = TextButton("+  Add group");
-            add.HorizontalContentAlignment = HorizontalAlignment.Left;
-            add.Margin = new Thickness(0, 6, 0, 0);
-            add.Click += (a, b) =>
-            {
-                var v = TextPrompt.Ask("New group name", "");
-                if (!string.IsNullOrWhiteSpace(v)) { App.Groups.CreateGroup(v); BuildUI(); }
-            };
-            Host.Children.Add(add);
-        }
-
-        // ---- drag reorder plumbing ----
-        private void MakeReorderable(FrameworkElement row, FrameworkElement handle, string format,
-            string payload, Action<string, string, bool> onDrop)
-        {
-            handle.Cursor = Cursors.SizeNS;
-            handle.PreviewMouseLeftButtonDown += (s, e) => BeginMaybeDrag(handle, e);
-            handle.PreviewMouseLeftButtonUp += (s, e) => EndMaybeDrag();
-            handle.MouseMove += (s, e) =>
-            {
-                if (!DragStarted(handle, e, false)) return;
-                try
-                {
-                    var data = new DataObject();
-                    data.SetData(format, payload);
-                    StartGhost(row, e);
-                    DragDrop.DoDragDrop(row, data, DragDropEffects.Move);
-                }
-                catch (Exception ex) { Log.Error("settings drag", ex); }
-                finally { EndGhost(); }
-            };
-
-            row.AllowDrop = true;
-            row.DragOver += (s, e) =>
-            {
-                UpdateGhost(e);
-                e.Effects = e.Data.GetDataPresent(format) ? DragDropEffects.Move : DragDropEffects.None;
-                e.Handled = true;
-            };
-            row.Drop += (s, e) =>
-            {
-                e.Handled = true;
-                if (!e.Data.GetDataPresent(format)) return;
-                var dragged = e.Data.GetData(format) as string;
-                if (dragged == null || dragged == payload) return;
-                bool below = e.GetPosition(row).Y > row.ActualHeight / 2;
-                onDrop(dragged, payload, below);
-            };
-        }
+        // ---- the drag ghost ----
 
         private DragGhostAdorner _ghost;
         private AdornerLayer _ghostLayer;
@@ -329,34 +232,6 @@ namespace QuickPane.UI
             catch { }
             _ghost = null;
             _ghostLayer = null;
-        }
-
-        private void ReorderSectionsByType(string draggedType, string targetType, bool below)
-        {
-            var ordered = _settings.Current.Sections.OrderBy(x => x.Order).ToList();
-            var d = ordered.FirstOrDefault(x => x.Type == draggedType);
-            var tg = ordered.FirstOrDefault(x => x.Type == targetType);
-            if (d == null || tg == null) return;
-            ordered.Remove(d);
-            int idx = ordered.IndexOf(tg);
-            ordered.Insert(below ? idx + 1 : idx, d);
-            for (int i = 0; i < ordered.Count; i++) ordered[i].Order = i;
-            _settings.Save();
-            BuildUI();
-        }
-
-        private void ReorderGroupsByPath(string draggedPath, string targetPath, bool below)
-        {
-            if (App.Groups == null) return;
-            var ordered = App.Groups.Groups.ToList();
-            var d = ordered.FirstOrDefault(g => string.Equals(g.FolderPath, draggedPath, StringComparison.OrdinalIgnoreCase));
-            var tg = ordered.FirstOrDefault(g => string.Equals(g.FolderPath, targetPath, StringComparison.OrdinalIgnoreCase));
-            if (d == null || tg == null) return;
-            ordered.Remove(d);
-            int idx = ordered.IndexOf(tg);
-            ordered.Insert(below ? idx + 1 : idx, d);
-            App.Groups.ReorderGroups(ordered);
-            BuildUI();
         }
     }
 }

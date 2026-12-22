@@ -1,3 +1,8 @@
+// Watchdog.cs
+// Purpose: a second copy of the app that waits for the first one to end, and starts it again after a crash.
+// Reason: nothing inside a process that is terminated can bring it back.
+// Defines: Watchdog.
+// Doc: docs/notes/QuickPane/Services/Watchdog.cs.md
 using System;
 using System.Diagnostics;
 using System.IO;
@@ -9,8 +14,8 @@ namespace QuickPane.Services
     /// Out-of-process crash recovery. The tray app launches a second copy of its own executable with
     /// "--watchdog &lt;pid&gt;", and that copy does nothing but wait for the first to exit.
     ///
-    /// It lives outside the app because the terminations recorded in the journal never reached a managed
-    /// handler, so anything hosted inside the process would die with it. The watchdog owns no windows,
+    /// It runs outside the app because the terminations recorded in the journal never reached a managed
+    /// handler, and anything hosted inside the process ends with it. The watchdog owns no windows,
     /// no tray icon, and no hooks, which keeps it to a few megabytes and gives the fault almost nothing
     /// to land on.
     ///
@@ -87,7 +92,15 @@ namespace QuickPane.Services
             // is still writing is never read as a crash.
             Thread.Sleep(600);
 
+            // A process can take a while to end after it has shut down, and a new session may have started by
+            // then. The heartbeat file is about that session, and it is not restarted.
             var state = CrashGuard.ReadState();
+            if (state.Valid && state.Pid != watchedPid)
+            {
+                Log.Info("watched pid " + watchedPid + " ended after session " + state.Session + " (pid " + state.Pid +
+                    ") had started, so the watchdog is exiting.");
+                return;
+            }
             if (state.Valid && state.Clean)
             {
                 Log.Info("watched pid " + watchedPid + " exited cleanly, so the watchdog is exiting.");

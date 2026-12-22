@@ -6,11 +6,11 @@
 ; "Pin to Quick Pane" folder verb, adds a startup entry, and launches the app. Uninstall preserves the
 ; user's groups and settings under %APPDATA%\QuickPane.
 ;
-; To build: open this file in Inno Setup, then press Compile. Build QuickPane.sln in Visual Studio
+; To build: open this file in Inno Setup 6.3 or later, then press Compile. Build QuickPane.sln in Visual Studio
 ; first so QuickPane.exe exists at the path in [Files].
 
 #define MyAppName "QuickPane"
-#define MyAppVersion "3.12.0"
+#define MyAppVersion "3.13.0"
 #define MyAppPublisher "PlexPixel"
 #define MyAppExe "QuickPane.exe"
 
@@ -28,8 +28,8 @@ OutputBaseFilename=QuickPaneSetup-{#MyAppVersion}-release
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
-ArchitecturesInstallIn64BitMode=x64
-ArchitecturesAllowed=x64
+ArchitecturesInstallIn64BitMode=x64compatible
+ArchitecturesAllowed=x64compatible
 CloseApplications=yes
 RestartApplications=no
 

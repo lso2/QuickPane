@@ -1,30 +1,30 @@
+// TextPrompt.cs
+// Purpose: a small window that asks for a single line of text, such as the name of a group.
+// Reason: the pane is a child window in Explorer's window. A window of its own takes the keyboard like any other.
+// Defines: TextPrompt.
+// Doc: docs/notes/QuickPane/UI/TextPrompt.cs.md
 using System;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
-using Microsoft.Win32;
 using QuickPane.Services;
 
 namespace QuickPane.UI
 {
     /// <summary>
-    /// Small top-level prompt for a single line of text. The embedded sidebar lives in Explorer's
-    /// process and cannot take keyboard focus, so any typing has to happen in a real top-level window
-    /// like this one, which becomes foreground and receives the keyboard normally.
+    /// Small top-level prompt for a single line of text. The pane is a child window of another program and is
+    /// not given the keyboard. This window is a top-level one, and typing in it works as in any other
+    /// window.
     /// </summary>
     internal static class TextPrompt
     {
         /// <summary>Returns the entered text, or null if cancelled or left blank.</summary>
         public static string Ask(string title, string initial = "")
         {
-            bool dark = ReadDark();
-            var bg = dark ? Color.FromRgb(0x24, 0x24, 0x24) : Color.FromRgb(0xF7, 0xF7, 0xF7);
-            var fg = new SolidColorBrush(dark ? Color.FromRgb(0xED, 0xED, 0xED) : Color.FromRgb(0x1A, 0x1A, 0x1A));
-            var border = new SolidColorBrush(dark ? Color.FromRgb(0x3A, 0x3A, 0x3A) : Color.FromRgb(0xCF, 0xCF, 0xCF));
-
             var win = new Window
             {
+                Title = title,
                 WindowStyle = WindowStyle.None,
                 AllowsTransparency = true,
                 Background = Brushes.Transparent,
@@ -40,21 +40,23 @@ namespace QuickPane.UI
             {
                 CornerRadius = new CornerRadius(8),
                 BorderThickness = new Thickness(1),
-                BorderBrush = border,
-                Background = new SolidColorBrush(bg),
+                BorderBrush = UiHelpers.AppBrush("SeparatorColor"),
+                Background = UiHelpers.AppBrush("PromptBackground"),
                 Padding = new Thickness(14)
             };
             var stack = new StackPanel();
             stack.Children.Add(new TextBlock
             {
                 Text = title,
-                Foreground = fg,
+                Foreground = UiHelpers.AppBrush("TextPrimary"),
                 FontSize = 13,
                 FontWeight = FontWeights.SemiBold,
                 Margin = new Thickness(0, 0, 0, 8)
             });
 
-            var box = new TextBox { Text = initial ?? string.Empty, FontSize = 13, Padding = new Thickness(4, 3, 4, 3) };
+            var box = UiHelpers.FieldBox(initial ?? string.Empty, title);
+            box.FontSize = 13;
+            box.Padding = new Thickness(4, 3, 4, 3);
             stack.Children.Add(box);
 
             string result = null;
@@ -64,8 +66,8 @@ namespace QuickPane.UI
                 HorizontalAlignment = HorizontalAlignment.Right,
                 Margin = new Thickness(0, 12, 0, 0)
             };
-            var ok = MakeButton("OK", fg, border);
-            var cancel = MakeButton("Cancel", fg, border);
+            var ok = MakeButton("OK");
+            var cancel = MakeButton("Cancel");
             cancel.Margin = new Thickness(0, 0, 8, 0);
             buttons.Children.Add(cancel);
             buttons.Children.Add(ok);
@@ -91,33 +93,19 @@ namespace QuickPane.UI
             return null;
         }
 
-        private static Button MakeButton(string text, Brush fg, Brush border)
+        private static Button MakeButton(string text)
         {
             return new Button
             {
                 Content = text,
                 MinWidth = 74,
                 Padding = new Thickness(8, 4, 8, 4),
-                Foreground = fg,
+                Foreground = UiHelpers.AppBrush("TextPrimary"),
                 Background = Brushes.Transparent,
-                BorderBrush = border,
+                BorderBrush = UiHelpers.AppBrush("SeparatorColor"),
                 BorderThickness = new Thickness(1),
                 Cursor = Cursors.Hand
             };
-        }
-
-        private static bool ReadDark()
-        {
-            try
-            {
-                using (var key = Registry.CurrentUser.OpenSubKey(
-                    @"SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize"))
-                {
-                    var v = key?.GetValue("AppsUseLightTheme");
-                    return v is int && (int)v == 0;
-                }
-            }
-            catch { return false; }
         }
     }
 }

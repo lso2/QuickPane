@@ -17,11 +17,10 @@ $AppData    = Join-Path $env:APPDATA   'QuickPane'
 $ExeName    = 'QuickPane.exe'
 
 function Find-SourceExe {
-    $here = Split-Path -Parent $MyInvocation.MyCommand.Definition
     $candidates = @(
-        (Join-Path $here $ExeName),
-        (Join-Path $here "QuickPane\bin\x64\Release\$ExeName"),
-        (Join-Path $here "QuickPane\bin\x64\Debug\$ExeName")
+        (Join-Path $PSScriptRoot $ExeName),
+        (Join-Path $PSScriptRoot "QuickPane\bin\x64\Release\$ExeName"),
+        (Join-Path $PSScriptRoot "QuickPane\bin\x64\Debug\$ExeName")
     )
     foreach ($c in $candidates) { if (Test-Path $c) { return $c } }
     throw "Could not find $ExeName. Build the solution in Visual Studio first (Ctrl+Shift+B), or place $ExeName next to this script."
@@ -29,14 +28,15 @@ function Find-SourceExe {
 
 Write-Host 'Installing QuickPane...' -ForegroundColor Cyan
 
-# 1. Stop any running instance so the file is not locked.
-Get-Process -Name 'QuickPane' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-Start-Sleep -Milliseconds 300
-
-# 2. Copy the executable into the per-user install folder.
+# 1. Ask a running copy to close, and wait until it and its watchdog are gone. A copy that is killed counts as
+#    crashed, the watchdog starts it again, and the Explorer windows stay as the pane left them.
 $src = Find-SourceExe
+Start-Process -FilePath $src -ArgumentList '--exit' -Wait
+
+# 2. Copy the executable and its .config, which turns on per-monitor scaling, into the per-user install folder.
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 Copy-Item -Force -Path $src -Destination (Join-Path $InstallDir $ExeName)
+Copy-Item -Force -Path "$src.config" -Destination (Join-Path $InstallDir "$ExeName.config")
 $exe = Join-Path $InstallDir $ExeName
 
 # 3. Register the "Pin to Quick Pane" context menu verb under HKCU (no admin needed).

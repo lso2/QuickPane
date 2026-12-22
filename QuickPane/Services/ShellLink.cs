@@ -16,9 +16,18 @@ namespace QuickPane.Services
     /// </summary>
     internal static class ShellLink
     {
+        /// <summary>Write a shortcut to a folder or file.</summary>
         public static void Create(string linkPath, string targetPath, string description = null)
         {
+            System.IO.File.WriteAllBytes(linkPath, Contents(targetPath, description));
+        }
+
+        /// <summary>The contents of a .lnk file for a folder or file. Windows looks the target up here, which
+        /// waits when it is on a share that does not answer. Writing the file afterwards does not.</summary>
+        public static byte[] Contents(string targetPath, string description)
+        {
             IShellLinkW link = (IShellLinkW)new CShellLink();
+            IStream stream = null;
             try
             {
                 link.SetPath(targetPath);
@@ -27,11 +36,19 @@ namespace QuickPane.Services
                 if (!string.IsNullOrEmpty(description))
                     link.SetDescription(description);
 
-                IPersistFile file = (IPersistFile)link;
-                file.Save(linkPath, false);
+                Marshal.ThrowExceptionForHR(CreateStreamOnHGlobal(IntPtr.Zero, true, out stream));
+                ((IPersistStream)link).Save(stream, false);
+
+                System.Runtime.InteropServices.ComTypes.STATSTG stat;
+                stream.Stat(out stat, 1); // 1 leaves out the name
+                var contents = new byte[stat.cbSize];
+                stream.Seek(0, 0, IntPtr.Zero);
+                stream.Read(contents, contents.Length, IntPtr.Zero);
+                return contents;
             }
             finally
             {
+                if (stream != null) Marshal.ReleaseComObject(stream);
                 Marshal.ReleaseComObject(link);
             }
         }
@@ -158,8 +175,22 @@ namespace QuickPane.Services
         [DllImport("shell32.dll")]
         private static extern void ILFree(IntPtr pidl);
 
+        [DllImport("ole32.dll")]
+        private static extern int CreateStreamOnHGlobal(IntPtr hGlobal, bool deleteOnRelease, out IStream stream);
+
         [ComImport, Guid("00021401-0000-0000-C000-000000000046")]
         private class CShellLink { }
+
+        [ComImport, InterfaceType(ComInterfaceType.InterfaceIsIUnknown),
+         Guid("00000109-0000-0000-C000-000000000046")]
+        private interface IPersistStream
+        {
+            void GetClassID(out Guid classId);
+            [PreserveSig] int IsDirty();
+            void Load(IStream stream);
+            void Save(IStream stream, [MarshalAs(UnmanagedType.Bool)] bool clearDirty);
+            void GetSizeMax(out long size);
+        }
 
         [ComImport, InterfaceType(ComInterfaceType.InterfaceIsIUnknown),
          Guid("000214F9-0000-0000-C000-000000000046")]
