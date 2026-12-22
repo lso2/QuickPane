@@ -337,7 +337,6 @@ QuickPane/
 ├── .github/workflows/ci.yml   # Build and test, started by hand from the Actions tab
 ├── scripts/                   # build.ps1 and test.ps1, the commands CI runs
 ├── tests/QuickPane.Tests/     # Unit tests (NUnit, .NET Framework 4.8)
-├── docs/notes/                # Per-file notes: measurements and decisions
 ├── screens/                   # Screenshots used in this README
 └── QuickPane/
     ├── QuickPane.csproj       # Project (.NET Framework 4.8, x64, WPF)
