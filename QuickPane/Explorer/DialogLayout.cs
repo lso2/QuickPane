@@ -39,6 +39,7 @@ namespace QuickPane.Explorer
         private int _smallest, _dpi;              // the client width the dialog's own controls need, at this scale
         private NM.RECT _opened, _widened;        // outer bounds before and after making room
         private int _clientW, _clientH;           // of the last pass
+        private int _placedStrip;                 // the strip the controls were last placed beside
         private int _sizedAt;                     // when it got this size
         private readonly DialogDrawing _drawing;
         private volatile int _toldW = -1, _toldH = -1;
@@ -67,6 +68,9 @@ namespace QuickPane.Explorer
         /// <summary>A person took hold of the dialog, by its title bar or by one of its borders, or let go of
         /// it.</summary>
         public void Dragged(bool started) { _drawing.Dragged(started); _worker.Ask(); }
+
+        /// <summary>The pointer moved onto a sizing edge of the dialog, or off it.</summary>
+        public void Pointed(bool onEdge) { if (_drawing.Pointed(onEdge)) _worker.Ask(); }
 
         /// <summary>The button that shows and hides the folders went down or up.</summary>
         public void FoldPressed(bool down) { _drawing.FoldPressed(down); _worker.Ask(); }
@@ -239,7 +243,8 @@ namespace QuickPane.Explorer
             var controls = VisibleControls();
             if (_drawing.Begin(client, controls)) _drawing.Show(strip, () => putBack = PlaceControls(controls, strip));
             if (_stopped) return;
-            Tell(strip, client.Height);
+            // While the controls keep the picture of an earlier size, the pane keeps the width they were placed beside.
+            Tell(_placedStrip, client.Height);
             if (_drawing.End()) _worker.Hold(HoldMs);
             if (sameSize && putBack > 0 && KeepsPuttingBack())
                 GiveUp("put " + putBack + " of its controls back over the inside pane " + _putBacks + " times at the same size", true);
@@ -279,6 +284,7 @@ namespace QuickPane.Explorer
                     break;
                 }
             }
+            _placedStrip = strip;
             return putBack;
         }
 

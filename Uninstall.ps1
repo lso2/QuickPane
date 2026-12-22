@@ -24,7 +24,18 @@ Remove-Item -Path 'HKCU:\Software\Classes\Directory\Background\shell\QuickPanePi
 # 3. Remove the startup entry.
 Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'QuickPane' -Force
 
-# 4. Remove the installed files.
+# 4. Show Explorer's navigation pane again when Install.ps1 hid it. The 5th byte of the value says whether it is shown.
+$NavMarker = Join-Path $InstallDir 'navpane-hidden.txt'
+$Sizer = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Modules\GlobalSettings\Sizer'
+if (Test-Path $NavMarker) {
+    $data = (Get-ItemProperty -Path $Sizer -Name 'PageSpaceControlSizer').PageSpaceControlSizer
+    if ($null -ne $data -and $data.Length -ge 8) {
+        $data[4] = 1
+        Set-ItemProperty -Path $Sizer -Name 'PageSpaceControlSizer' -Value ([byte[]]$data) -Type Binary
+    }
+}
+
+# 5. Remove the installed files.
 Remove-Item -Path $InstallDir -Recurse -Force
 
 Write-Host ''

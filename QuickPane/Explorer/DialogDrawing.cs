@@ -25,6 +25,7 @@ namespace QuickPane.Explorer
         private const int SeriesMs = 100;  // 2 sizes within this time are a series
         private const int DoneMs = 120;    // the dialog can lay its controls out again for this long after its last size
         private const string HeldMark = "QuickPane.DrawingHeld"; // on a control as long as its drawing is held
+        private const string StyleMark = "QuickPane.StyleHeld";  // on a control whose WS_VISIBLE style was taken off here
 
         private readonly IntPtr _dialog;
         private readonly List<IntPtr> _held = new List<IntPtr>();
@@ -39,7 +40,9 @@ namespace QuickPane.Explorer
 
         // Written on the UI thread.
         private volatile bool _grabbed, _letGo, _pressed, _released;
+        private volatile bool _armed, _arrived;   // the pointer is on a sizing edge, and came there since the last pass
         private NM.POINT _grabbedAt;
+        private bool _armHeld;             // the drawing is held for the pointer on the edge, before any drag
 
         public DialogDrawing(IntPtr dialog) { _dialog = dialog; }
 
@@ -71,6 +74,17 @@ namespace QuickPane.Explorer
             _released = !down;
         }
 
+        /// <summary>The pointer moved onto a sizing edge of the dialog, or off it. True when that is a change. The
+        /// dialog lays its controls out for the first step of a drag before the drag's event comes, and the drawing is
+        /// held from the pointer's arrival.</summary>
+        public bool Pointed(bool onEdge)
+        {
+            if (onEdge == _armed) return false;
+            if (onEdge) _arrived = true;
+            _armed = onEdge;
+            return true;
+        }
+
         /// <summary>True for a control that has no WS_VISIBLE style only as long as its drawing is held.</summary>
         public bool Holds(IntPtr control) { return _held.Contains(control); }
 
@@ -86,7 +100,7 @@ namespace QuickPane.Explorer
             // A button that is held down has the mouse capture.
             if (_pressed && ReadThread().hwndCapture == IntPtr.Zero) FoldPressed(false);
             bool pressed = _pressed, released = _released, letGo = _letGo;
-            bool grabbed = _grabbed && WindowPlace.IsOnBorder(_dialog, _grabbedAt);
+            bool grabbed = _grabbed && (_armHeld || WindowPlace.IsOnBorder(_dialog, _grabbedAt));
             _grabbed = _letGo = _released = false;
             if (grabbed || pressed || released || (resized && (now - _since < SeriesMs || IsInSizeLoop()))) _series = true;
             if (letGo) _series = false;
@@ -96,15 +110,35 @@ namespace QuickPane.Explorer
                 _sizing = true;
             }
             if (resized) _drawn = false;
-            if (!_sizing) return true;
+            if (!_sizing) return !HoldForEdge(controls);
 
             bool start = _held.Count == 0;
             Hold(controls);
+            // The dialog shows some held controls again at its own place while its size changes, under the pane.
+            foreach (var control in _held) if (IsShown(control)) Allow(control, false);
             if (start) _late = resized || HasNewSize();
             if (!pressed && (!_series || _late || now - _since > PauseMs)) return true;
             // The area a larger dialog has gained is black until the dialog fills it.
             if (resized) NM.RedrawWindow(_dialog, IntPtr.Zero, IntPtr.Zero, NM.RDW_UPDATENOW | NM.RDW_NOCHILDREN);
             return false;
+        }
+
+        // Before any drag. True while the drawing is held for the pointer on the edge. A picture that is still due is
+        // drawn before the hold.
+        private bool HoldForEdge(List<IntPtr> controls)
+        {
+            if (_arrived)
+            {
+                _arrived = false;
+                if (_armed && !_armHeld)
+                {
+                    NM.RedrawWindow(_dialog, IntPtr.Zero, IntPtr.Zero, NM.RDW_UPDATENOW | NM.RDW_ALLCHILDREN);
+                    Hold(controls);
+                    _armHeld = true;
+                }
+            }
+            else if (_armHeld && !_armed) LetGo();
+            return _armHeld;
         }
 
         /// <summary>Have the controls placed, and drawn when the screen does not show them at these places.</summary>
@@ -132,7 +166,7 @@ namespace QuickPane.Explorer
         /// <summary>The end of a pass. True when the next one is due in a moment.</summary>
         public bool End()
         {
-            if (!_sizing) { LetGo(); return false; }
+            if (!_sizing) { if (!_armHeld) LetGo(); return false; }
             if (_clock.ElapsedMilliseconds - _since <= DoneMs || !_drawn) return true;
             if (_pressed || IsInSizeLoop()) return false; // the next size or the release raises an event
             LetGo();
@@ -142,7 +176,7 @@ namespace QuickPane.Explorer
         /// <summary>Let the controls draw by themselves again.</summary>
         public void LetGo()
         {
-            _sizing = _series = false;
+            _sizing = _series = _armHeld = false;
             if (_held.Count == 0) return;
             foreach (var control in _held)
             {
@@ -179,9 +213,20 @@ namespace QuickPane.Explorer
             }
         }
 
+        // A toolbar handles WM_SETREDRAW itself and keeps its WS_VISIBLE style. It still draws when the dialog moves it,
+        // and the dialog paints its background where it was. Its style is taken off and put back here, as DefWindowProc
+        // does for the other controls. The mark stays on it across a QuickPane that ended in between.
         private static void Allow(IntPtr control, bool drawing)
         {
             NM.SendMessage(control, NM.WM_SETREDRAW, new IntPtr(drawing ? 1 : 0), IntPtr.Zero);
+            long style = NM.GetWindowLongPtr(control, NM.GWL_STYLE).ToInt64();
+            if (!drawing && (style & NM.WS_VISIBLE) != 0)
+            {
+                SetProp(control, StyleMark, new IntPtr(1));
+                NM.SetWindowLongPtr(control, NM.GWL_STYLE, new IntPtr(style & ~NM.WS_VISIBLE));
+            }
+            else if (drawing && RemoveProp(control, StyleMark) != IntPtr.Zero)
+                NM.SetWindowLongPtr(control, NM.GWL_STYLE, new IntPtr(style | NM.WS_VISIBLE));
         }
 
         // The picture is finished when this returns. Without RDW_UPDATENOW, the dialog would draw it when it has nothing

@@ -58,10 +58,24 @@ Set-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Na
 # 5. Make sure the data folder exists. The app writes a default settings.json on first run.
 New-Item -ItemType Directory -Force -Path (Join-Path $AppData 'Groups') | Out-Null
 
-# 6. Launch.
+# 6. Hide Explorer's own navigation pane. Explorer keeps its width in the first 4 bytes of this value and whether it
+#    is shown in the next 4, and new Explorer windows read it. A pane that is hidden already stays as it is, and
+#    Uninstall.ps1 shows it again only when this script hid it.
+$Sizer = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Modules\GlobalSettings\Sizer'
+$NavMarker = Join-Path $InstallDir 'navpane-hidden.txt'
+$data = (Get-ItemProperty -Path $Sizer -Name 'PageSpaceControlSizer' -ErrorAction SilentlyContinue).PageSpaceControlSizer
+if ($null -eq $data -or $data.Length -lt 8) { $data = [byte[]](0xa0,0,0,0,1,0,0,0,0,0,0,0,0xec,0x03,0,0) }
+if ($data[4] -ne 0) {
+    $data[4] = 0
+    New-Item -Path $Sizer -Force | Out-Null
+    Set-ItemProperty -Path $Sizer -Name 'PageSpaceControlSizer' -Value ([byte[]]$data) -Type Binary
+    Set-Content -Path $NavMarker -Value "Install.ps1 hid Explorer's navigation pane."
+}
+
+# 7. Launch.
 Start-Process -FilePath $exe
 
 Write-Host ''
 Write-Host 'QuickPane installed and running.' -ForegroundColor Green
 Write-Host 'A tray icon is now in the notification area. Open any File Explorer window and the sidebar appears on the left.'
-Write-Host 'If you still see the built-in navigation pane, turn it off once via View, Navigation pane, Navigation pane. Explorer remembers the choice.'
+Write-Host "Explorer's own navigation pane is hidden in new Explorer windows. Windows that were open keep it until they are closed."

@@ -78,6 +78,8 @@
     <Compile Include="Interop\ExplorerTabs.cs" />
     <Compile Include="Interop\ExplorerBorder.cs" />
     <Compile Include="Interop\WindowPlace.cs" />
+    <Compile Include="Interop\PointerButton.cs" />
+    <Compile Include="Interop\DpiContext.cs" />
     <Compile Include="Interop\DialogNavigator.cs" />
     <Compile Include="Explorer\ExplorerWatcher.cs" />
     <Compile Include="Explorer\ExplorerWindow.cs" />

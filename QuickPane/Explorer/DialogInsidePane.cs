@@ -112,6 +112,9 @@ namespace QuickPane.Explorer
         /// it.</summary>
         public void Dragged(bool started) { _layout.Dragged(started); }
 
+        /// <summary>The pointer moved onto a sizing edge of the dialog, or off it.</summary>
+        public void Pointed(bool onEdge) { _layout.Pointed(onEdge); }
+
         /// <summary>The button that shows and hides the folders went down or up.</summary>
         public void FoldPressed(bool down) { _layout.FoldPressed(down); }
 

@@ -21,8 +21,10 @@ namespace QuickPane.Explorer
     /// Reserved: the host fills the window, and Explorer keeps the sidebar's space free inside it
     /// (ExplorerBorder). This lasts through every new size, and Explorer ends it with the next folder change.
     ///
-    /// The content is moved, except while a border of the window is dragged. The space is reserved for that time,
-    /// and Explorer places the content next to the sidebar by itself in every step.
+    /// The content is moved, except while the pointer is on a sizing edge of the window and while a border is
+    /// dragged. The space is reserved for that time, and Explorer places the content next to the sidebar by itself
+    /// in every step. The switch is made when the pointer arrives on the edge. Explorer's first step comes a few
+    /// milliseconds after the button goes down, and a switch started by the drag itself is still running then.
     ///
     /// Each call to Explorer's windows waits for Explorer, which can be busy for seconds with a slow folder. These
     /// calls run on the window's own WindowWorker thread, the mover. The public methods are for the UI thread.
@@ -42,12 +44,15 @@ namespace QuickPane.Explorer
         private volatile int _top;
         private volatile bool _ended;
         private volatile bool _dragged;   // the window is being moved or sized
+        private volatile bool _armed;     // the pointer is on a sizing edge of the window
         private NM.POINT _grabbedAt;      // where the pointer was when the drag started
 
         // Written by the mover.
         private volatile int _reserved;   // the width Explorer was last asked to reserve, or 0
         private ExplorerBorder _border;
-        private bool _inDrag;             // the start of the present drag was handled
+        private bool _reserving;          // the tabs were switched to reserved space
+        private bool _dragChecked;        // the start of the present drag was looked at
+        private bool _dragOnBorder;       // the present drag sizes the window
 
         public ExplorerContent(IntPtr cabinet)
         {
@@ -127,6 +132,14 @@ namespace QuickPane.Explorer
             _mover.Ask();
         }
 
+        /// <summary>The pointer moved onto a sizing edge of the window, or off it.</summary>
+        public void Pointed(bool onEdge)
+        {
+            if (_width == 0 || onEdge == _armed) return;
+            _armed = onEdge;
+            _mover.Ask();
+        }
+
         /// <summary>Give the content the whole window back, and stop.</summary>
         public void End()
         {
@@ -142,15 +155,23 @@ namespace QuickPane.Explorer
         private void Work()
         {
             if (_ended || _width == 0) return;
-            if (_dragged && !_inDrag)
+            bool reserve = _armed;
+            if (_dragged)
             {
-                _inDrag = true;
-                if (WindowPlace.IsOnBorder(_cabinet, _grabbedAt)) SwitchTabs(true);
+                // A drag that started away from the edge band: the pointer got there faster than its event, or the
+                // window is moved.
+                if (!_dragChecked)
+                {
+                    _dragChecked = true;
+                    _dragOnBorder = _armed || WindowPlace.IsOnBorder(_cabinet, _grabbedAt);
+                }
+                reserve |= _dragOnBorder;
             }
-            else if (!_dragged && _inDrag)
+            else _dragChecked = false;
+            if (reserve != _reserving)
             {
-                _inDrag = false;
-                SwitchTabs(false);
+                _reserving = reserve;
+                SwitchTabs(reserve);
             }
 
             for (var c = NextHost(IntPtr.Zero); c != IntPtr.Zero; c = NextHost(c))
@@ -158,7 +179,7 @@ namespace QuickPane.Explorer
                 if (!NeedsMove(c)) continue;
                 int from = Environment.TickCount;
                 // A drag that was faster than the switch, one with the keyboard, or a maximized window dragged down.
-                if (!_inDrag || !Reserve(c)) Put(c, _width - ReservedIn(c));
+                if (!_reserving || !Reserve(c)) Put(c, _width - ReservedIn(c));
                 int took = Environment.TickCount - from;
                 if (took > SlowMs) Log.Info("Explorer window " + _cabinet.ToString("X") + " took " + took + " ms to move its content.");
             }

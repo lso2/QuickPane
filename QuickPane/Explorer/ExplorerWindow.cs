@@ -200,6 +200,12 @@ namespace QuickPane.Explorer
             if (_ready && !_disposed) _content.Dragged(started);
         }
 
+        /// <summary>The pointer moved to this point of the screen.</summary>
+        public void Pointed(NM.POINT at)
+        {
+            if (_ready && !_disposed) _content.Pointed(WindowPlace.IsOnSizingEdge(_cabinet, at));
+        }
+
         private static int ClampWidth(int w)
         {
             if (w < 160) return 160;

@@ -173,9 +173,11 @@ git clone https://github.com/lso2/QuickPane.git
 
 > The installer's `[Files]` source is the `Release\x64` output. If you build `Debug`, change `Release` to `Debug` in `Installer.iss`.
 
-### Recommended: hide Explorer's own navigation pane
+### Explorer's own navigation pane
 
-Windows' built-in navigation pane is shown next to QuickPane until you turn it off. In any Explorer window, open the **View** tab, click **Navigation pane**, and uncheck **Navigation pane**. QuickPane is then the only tree on the left.
+The installer hides Windows' built-in navigation pane, and QuickPane is the only tree on the left of new Explorer windows. Windows that were open during the install keep it until they are closed. Uninstalling QuickPane shows the navigation pane again, unless it was hidden before the install.
+
+To show or hide it by hand, open the **View** tab in any Explorer window, click **Navigation pane**, and check or uncheck **Navigation pane**.
 
 ![Explorer's View ribbon with the Navigation pane toggle open](screens/hide-nav-pane-windows.jpg)
 

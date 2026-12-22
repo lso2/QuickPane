@@ -114,6 +114,7 @@ namespace QuickPane.Explorer
 
         private void OnLocationEvent(uint eventType, IntPtr hwnd, int idObject, int idChild, uint thread)
         {
+            if (idObject == NM.OBJID_CURSOR) { OnPointerMoved(); return; }
             if (idObject != NM.OBJID_WINDOW) return;
 
             if (_windows.TryGetValue(hwnd, out var win))
@@ -137,6 +138,16 @@ namespace QuickPane.Explorer
             }
             // The content inside a tab. A navigation takes back the space that a drag had Explorer reserve.
             else if (_windows.TryGetValue(NM.GetParent(parent), out owner) && owner.IsContentHost(parent)) owner.ApplyLayout();
+        }
+
+        // The location event of the pointer. A window gets ready for a drag of its border when the pointer arrives
+        // on its sizing edge, before the button goes down. Nothing changes while the button is held: during a drag
+        // the pointer runs ahead of the border, and a file dragged across a window is no reason to change it.
+        private void OnPointerMoved()
+        {
+            NM.POINT at;
+            if (_windows.Count == 0 || PointerButton.IsDown() || !NM.GetCursorPos(out at)) return;
+            foreach (var win in _windows.Values) win.Pointed(at);
         }
 
         private void OnDragEvent(uint eventType, IntPtr hwnd, int idObject, int idChild, uint thread)

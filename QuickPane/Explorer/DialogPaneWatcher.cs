@@ -129,12 +129,22 @@ namespace QuickPane.Explorer
         // Location events come in for every window of every app. All of these lookups are local.
         private void OnLoc(uint evt, IntPtr hwnd, int idObject, int idChild, uint thread)
         {
+            if (idObject == NM.OBJID_CURSOR) { OnPointerMoved(); return; }
             if (idObject != NM.OBJID_WINDOW || (_inside.Count == 0 && _beside.Count == 0)) return;
             DialogInsidePane inside;
             FollowerPane beside;
             if (_inside.TryGetValue(hwnd, out inside)) inside.DialogMoved();
             else if (_beside.TryGetValue(hwnd, out beside)) PositionBeside(hwnd, beside);
             else if (_inside.TryGetValue(NM.GetParent(hwnd), out inside)) inside.Check(); // a control inside the dialog
+        }
+
+        // The location event of the pointer. A dialog holds its drawing when the pointer arrives on its sizing edge,
+        // before a drag of that edge. Nothing changes while the button is held.
+        private void OnPointerMoved()
+        {
+            NM.POINT at;
+            if (_inside.Count == 0 || PointerButton.IsDown() || !NM.GetCursorPos(out at)) return;
+            foreach (var kv in _inside) kv.Value.Pointed(WindowPlace.IsOnSizingEdge(kv.Key, at));
         }
 
         // The press on a border, or on the "Hide Folders" button, comes before the first new size of a dialog. That button is
@@ -161,9 +171,11 @@ namespace QuickPane.Explorer
 
         // ---- finding file dialogs --------------------------------------------
 
+        // A file dialog comes to the front while it is still hidden, and it takes the size it was closed at only after
+        // that. Its show event comes once it has that size.
         private void LookAt(IntPtr hwnd)
         {
-            if (_mode == "off" || hwnd == IntPtr.Zero || NM.ClassOf(hwnd) != "#32770") return;
+            if (_mode == "off" || hwnd == IntPtr.Zero || !NM.IsWindowVisible(hwnd) || NM.ClassOf(hwnd) != "#32770") return;
             if (Attached(hwnd) || _looking.Contains(hwnd) || IsOwnDialog(hwnd) || IsChild(hwnd)) return;
             Look(hwnd, 0);
         }
@@ -200,9 +212,11 @@ namespace QuickPane.Explorer
         // ---- attaching -------------------------------------------------------
 
         /// <summary>Why a dialog gets a beside pane, or null for an inside one.</summary>
-        private string BesideReason(string owner, DialogNavigator.DialogKind kind)
+        private string BesideReason(IntPtr hwnd, string owner, DialogNavigator.DialogKind kind)
         {
             if (_mode == "beside") return "pane mode is beside";
+            // A pane inside it would turn all of QuickPane DPI-unaware. The beside pane is a window of its own.
+            if (!DpiContext.IsSameAsOwn(hwnd)) return "the app scales for the screen another way than QuickPane";
             // comdlg32 lays these out itself, and they break when their controls are moved.
             if (kind == DialogNavigator.DialogKind.Classic) return "classic comdlg32 dialog";
             if (IsKnownHostile(owner)) return "Photoshop dialogs run their own layout";
@@ -235,7 +249,7 @@ namespace QuickPane.Explorer
             {
                 var owner = DialogNavigator.Owner(hwnd);
                 ActiveDialog.App = owner;
-                var beside = BesideReason(owner, kind);
+                var beside = BesideReason(hwnd, owner, kind);
                 if (beside != null)
                 {
                     // A beside pane where an inside one was expected looks the same as no pane at all, and

@@ -83,6 +83,50 @@ Filename: "{app}\{#MyAppExe}"; Description: "Launch QuickPane"; Flags: nowait po
 Filename: "{app}\{#MyAppExe}"; Parameters: "--exit"; Flags: runhidden waituntilterminated; RunOnceId: "StopQuickPane"
 
 [Code]
+const
+  SizerKey = 'Software\Microsoft\Windows\CurrentVersion\Explorer\Modules\GlobalSettings\Sizer';
+  SizerValue = 'PageSpaceControlSizer';
+  NavPaneMarker = '{app}\navpane-hidden.txt';
+
+{ Explorer keeps the width of its navigation pane in the first 4 bytes of this value, and whether it is shown in the
+  next 4. New Explorer windows read it. The pane of QuickPane takes the navigation pane's place. A navigation pane
+  that is hidden already stays as it is, and the uninstaller leaves it hidden then. }
+procedure HideNavigationPane;
+var
+  Data: AnsiString;
+begin
+  if not RegQueryBinaryValue(HKCU, SizerKey, SizerValue, Data) or (Length(Data) < 8) then
+    Data := #$a0#0#0#0#1#0#0#0#0#0#0#0#$ec#$03#0#0;
+  if Data[5] = #0 then Exit;
+  Data[5] := #0;
+  if RegWriteBinaryValue(HKCU, SizerKey, SizerValue, Data) then
+    SaveStringToFile(ExpandConstant(NavPaneMarker), 'The installer hid Explorer''s navigation pane.', False);
+end;
+
+{ The navigation pane comes back with QuickPane's removal, when the installer was the one that hid it. }
+procedure ShowNavigationPaneAgain;
+var
+  Data: AnsiString;
+begin
+  if not FileExists(ExpandConstant(NavPaneMarker)) then Exit;
+  if RegQueryBinaryValue(HKCU, SizerKey, SizerValue, Data) and (Length(Data) >= 8) then
+  begin
+    Data[5] := #1;
+    RegWriteBinaryValue(HKCU, SizerKey, SizerValue, Data);
+  end;
+  DeleteFile(ExpandConstant(NavPaneMarker));
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssPostInstall then HideNavigationPane;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usUninstall then ShowNavigationPaneAgain;
+end;
+
 { Same reasoning on the way in: an upgrade over a running copy has to stop it before the executable can
   be replaced, and Inno's own force-close would look like a crash to the watchdog. }
 function PrepareToInstall(var NeedsRestart: Boolean): String;

@@ -500,6 +500,7 @@ namespace QuickPane.Interop
 
         public const int OBJID_WINDOW = 0;
         public const int OBJID_CLIENT = unchecked((int)0xFFFFFFFC);
+        public const int OBJID_CURSOR = unchecked((int)0xFFFFFFF7);
 
         public static readonly IntPtr HWND_TOP = IntPtr.Zero;
 
